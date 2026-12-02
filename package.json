@@ -1,10 +1,10 @@
 {
   "name": "discord-chatgpt-bot",
-  "version": "2.5.1",
+  "version": "3.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node -e \"fs.rmSync('build',{recursive:true,force:true,maxRetries:10,retryDelay:200});fs.rmSync('tsconfig.tsbuildinfo',{force:true})\" && tsc && tsc-alias",
+    "build": "node -e \"fs.rmSync('build',{recursive:true,force:true,maxRetries:10,retryDelay:200});fs.rmSync('tsconfig.tsbuildinfo',{force:true})\" && tsc && tsc-alias && node -e \"fs.cpSync('src/config/markdownGuide.txt','build/config/markdownGuide.txt')\"",
     "dev": "tsx watch src/index.ts",
     "format": "prettier --write \"**/*.{js,mjs,cjs,ts,md,json,yml,yaml}\"",
     "format:check": "prettier --check \"**/*.{js,mjs,cjs,ts,md,json,yml,yaml}\"",
@@ -32,7 +32,7 @@
   },
   "overrides": {
     "@xmldom/xmldom": "^0.9.12",
-    "undici": "^7.18.2",
+    "undici": "^8.14.0",
     "uuid": "^11.1.1"
   },
   "dependencies": {
@@ -42,9 +42,10 @@
     "logform": "^2.7.0",
     "luxon": "^3.7.2",
     "mathjax-full": "^3.2.2",
-    "openai": "^7.65.0",
+    "openai": "^7.68.0",
     "sanitize-html": "^2.18.2",
-    "sharp": "^0.35.5",
+    "sharp": "^0.35.6",
+    "undici": "^8.14.0",
     "winston": "^3.19.0",
     "winston-daily-rotate-file": "^5.0.0"
   },
@@ -55,9 +56,9 @@
     "@types/sanitize-html": "^2.16.2",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.9",
-    "eslint-plugin-jsdoc": "^65.6.0",
+    "eslint-plugin-jsdoc": "^65.6.3",
     "eslint-plugin-prettier": "^5.5.7",
-    "globals": "^17.14.0",
+    "globals": "^17.15.0",
     "lint-staged": "^17.6.3",
     "prettier": "^3.10.1",
     "prettier-plugin-organize-imports": "^4.3.0",

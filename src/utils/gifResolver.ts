@@ -26,6 +26,16 @@ const MAX_EMBED_BYTES = 8 * 1024 * 1024;
 /** Abort validation requests that hang rather than stalling the whole reply. */
 const HEAD_TIMEOUT_MS = 5_000;
 
+/** Give up on a Giphy search that hangs; the SDK takes no abort signal, so it is raced. */
+const SEARCH_TIMEOUT_MS = 5_000;
+
+/**
+ * Total time all GIF searches and HEAD checks for one reply may take, across every
+ * re-roll. Each search can cost two queries and up to {@link SEARCH_LIMIT} HEAD checks, so
+ * without an overall budget a reply with several references could stall for minutes.
+ */
+export const GIF_LOOKUP_BUDGET_MS = 15_000;
+
 /** Giphy rejects anything longer with HTTP 414, so queries are cut to fit. */
 const MAX_QUERY_CHARS = 50;
 
@@ -36,7 +46,7 @@ let _client: GiphyFetch | undefined;
 
 /**
  * Read the API key. An unset key is not an error: it switches GIF resolution off, so
- * searches return null and the resolvers leave text untouched.
+ * searches return null and the resolvers strip GIF references they cannot verify.
  * @returns The configured key, or an empty string when GIFs are disabled.
  */
 function apiKey(): string {
@@ -68,32 +78,47 @@ function redactKey(text: string): string {
 /**
  * Pick the largest rendition Discord will actually embed. `size` is a byte count as a
  * string and is occasionally absent, in which case the rendition is treated as unknown
- * and skipped in favour of one with a known, in-budget size.
+ * and skipped in favour of one with a known, in-budget size. When nothing fits, the
+ * smallest known size is used, and with no sizes at all the last candidate, which is the
+ * smallest rendition by Giphy's design.
  * @param images - The rendition set from a Giphy result.
  * @returns The chosen rendition URL, or null when none is usable.
  */
 function pickRendition(images: GiphyImages): string | null {
   const candidates: GiphyRendition[] = [images.original, images.downsized_medium, images.downsized];
-  for (const rendition of candidates) {
-    const bytes = Number(rendition?.size ?? NaN);
-    if (rendition?.url && Number.isFinite(bytes) && bytes > 0 && bytes <= MAX_EMBED_BYTES) {
-      return rendition.url;
-    }
-  }
-  return candidates.find((r) => r?.url)?.url ?? null;
+  const sized = candidates
+    .filter((r) => r?.url)
+    .map((r) => ({ url: r.url, bytes: Number(r.size ?? NaN) }));
+  const known = sized.filter(({ bytes }) => Number.isFinite(bytes) && bytes > 0);
+  const inBudget = known.find(({ bytes }) => bytes <= MAX_EMBED_BYTES);
+  if (inBudget) return inBudget.url;
+  if (known.length) return known.reduce((a, b) => (b.bytes < a.bytes ? b : a)).url;
+  return sized.at(-1)?.url ?? null;
+}
+
+/**
+ * Milliseconds left before a deadline, floored at zero.
+ * @param deadline - Epoch milliseconds.
+ * @returns Remaining time.
+ */
+function remaining(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
 }
 
 /**
  * Confirm a URL really serves an image before it is put in front of users. Guards against
  * dead CDN entries and against Giphy handing back a non-image asset.
  * @param url - Candidate GIF URL.
+ * @param deadline - Epoch milliseconds after which the check is abandoned.
  * @returns True when the URL responds OK with an image content type.
  */
-async function isLiveImage(url: string): Promise<boolean> {
+async function isLiveImage(url: string, deadline: number): Promise<boolean> {
+  const timeout = Math.min(HEAD_TIMEOUT_MS, remaining(deadline));
+  if (timeout <= 0) return false;
   try {
     const res = await fetch(url, {
       method: "HEAD",
-      signal: AbortSignal.timeout(HEAD_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeout),
     });
     const contentType = res.headers.get("content-type") ?? "";
     if (res.ok && contentType.startsWith("image")) return true;
@@ -123,22 +148,41 @@ function capLength(term: string): string {
  * Run one Giphy search and return the first result that survives validation.
  * @param client - The Giphy client.
  * @param term - Search phrase, already within the length limit.
+ * @param deadline - Epoch milliseconds after which the search and its checks are abandoned.
  * @returns A verified GIF URL, or null.
  */
-async function searchOnce(client: GiphyFetch, term: string): Promise<string | null> {
+async function searchOnce(
+  client: GiphyFetch,
+  term: string,
+  deadline: number,
+): Promise<string | null> {
+  const timeout = Math.min(SEARCH_TIMEOUT_MS, remaining(deadline));
+  if (timeout <= 0) return null;
+
   let results;
+  let timer: NodeJS.Timeout | undefined;
   try {
-    ({ data: results } = await client.search(term, { rating: GIPHY_RATING, limit: SEARCH_LIMIT }));
+    // The SDK cannot be aborted, so a hung request is abandoned (it settles in the
+    // background) rather than cancelled
+    const timedOut = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`timed out after ${timeout}ms`)), timeout);
+    });
+    ({ data: results } = await Promise.race([
+      client.search(term, { rating: GIPHY_RATING, limit: SEARCH_LIMIT }),
+      timedOut,
+    ]));
   } catch (err: unknown) {
     logger.error(
       `[gif] Search failed for "${term}": ${redactKey(err instanceof Error ? err.message : String(err))}`,
     );
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 
   for (const gif of results) {
     const url = pickRendition(gif.images);
-    if (url && (await isLiveImage(url))) return url;
+    if (url && (await isLiveImage(url, deadline))) return url;
   }
   return null;
 }
@@ -148,21 +192,25 @@ async function searchOnce(client: GiphyFetch, term: string): Promise<string | nu
  * link slugs routinely produce - are capped to Giphy's limit, and a phrase that matches
  * nothing is retried on its first few words before giving up.
  * @param query - Keywords to search for.
- * @returns A verified GIF URL, or null when nothing usable was found.
+ * @param deadline - Epoch milliseconds after which no further requests are made.
+ * @returns A verified GIF URL, or null when nothing usable was found in time.
  */
-export async function searchGif(query: string): Promise<string | null> {
+export async function searchGif(
+  query: string,
+  deadline = Date.now() + GIF_LOOKUP_BUDGET_MS,
+): Promise<string | null> {
   const client = getClient();
   if (!client) return null;
 
   const term = capLength(query.trim().replace(/\s+/g, " "));
   if (!term) return null;
 
-  const hit = await searchOnce(client, term);
+  const hit = await searchOnce(client, term, deadline);
   if (hit) return hit;
 
   const narrowed = term.split(" ").slice(0, FALLBACK_QUERY_WORDS).join(" ");
   if (narrowed !== term) {
-    const fallback = await searchOnce(client, narrowed);
+    const fallback = await searchOnce(client, narrowed, deadline);
     if (fallback) return fallback;
   }
 
@@ -198,8 +246,15 @@ export function slugToQuery(slug: string): string {
  * Matches the GIF page links the model may invent - Tenor, Giphy, and Klipy (the library
  * Discord itself now uses). None of these are verifiable as written, so each is re-searched
  * and replaced with a direct URL or dropped.
+ *
+ * The slug (group 1) is lazy, so it ends at the first point where the rest can match: an
+ * optional trailing slash, an optional query string or fragment (consumed so a stripped
+ * link does not leave `?foo=bar` behind), then a boundary. The boundary set is whitespace,
+ * end of text, or any character that cannot appear in a slug and commonly follows a link
+ * in prose or markdown: sentence punctuation, closing brackets, `*` (bold), `>` (angle
+ * brackets around a link), quotes, backticks (written as \x60) and `|` (table cells).
  */
-const GIF_PAGE_PATTERN = String.raw`https?://(?:[\w-]+\.)?(?:tenor\.com/view/|giphy\.com/gifs/|klipy\.com/gifs/)([\w\-%]+?)(?:/|\b)(?=\s|$|[.,!?)])`;
+const GIF_PAGE_PATTERN = String.raw`https?://(?:[\w-]+\.)?(?:tenor\.com/view/|giphy\.com/gifs/|klipy\.com/gifs/)([\w\-%]+?)/?(?:[?#][^\s<>"'*)\]\x60|]*?)?(?=[\s.,!?;:)\]*>"'\x60|]|$)`;
 
 /** Matches the `[GIF: keywords]` placeholder the system prompt asks the model to emit. */
 const GIF_PLACEHOLDER_PATTERN = String.raw`\[GIF:\s*([^\]]+)\]`;
@@ -245,24 +300,37 @@ function tidy(text: string): string {
 }
 
 /**
- * Replace `[GIF: keywords]` placeholders with verified GIF URLs.
+ * Remove every GIF placeholder and model-written GIF page link without looking any of them
+ * up. Used when lookups are off (no API key) or the per-reply time budget is spent, where
+ * a re-roll could not verify anything either.
+ * @param text - Reply text.
+ * @returns The text with all unverified GIF references removed.
+ */
+export function stripGifReferences(text: string): string {
+  return tidy(text.replace(gifPlaceholderRe(), "").replace(gifPageRe(), ""));
+}
+
+/**
+ * Replace `[GIF: keywords]` placeholders with verified GIF URLs. Without an API key nothing
+ * can be verified, so every placeholder is stripped.
  * @param text - Reply text that may contain placeholders.
  * @param stripUnresolved - When true, placeholders with no result are removed; when
  *   false they are left in place so the caller can detect the failure and re-roll.
+ * @param deadline - Epoch milliseconds after which no further lookups are made.
  * @returns The text with placeholders resolved, removed, or left pending.
  */
 export async function resolveGifPlaceholders(
   text: string,
   stripUnresolved: boolean,
+  deadline = Date.now() + GIF_LOOKUP_BUDGET_MS,
 ): Promise<string> {
-  if (!apiKey()) return text;
-
   const matches = Array.from(text.matchAll(gifPlaceholderRe()));
   if (!matches.length) return text;
+  if (!apiKey()) return tidy(text.replace(gifPlaceholderRe(), ""));
 
   let result = text;
   for (const match of matches) {
-    const url = await searchGif((match[1] ?? "").trim());
+    const url = await searchGif((match[1] ?? "").trim(), deadline);
     if (url) {
       result = result.replace(match[0], url);
     } else if (stripUnresolved) {
@@ -276,23 +344,27 @@ export async function resolveGifPlaceholders(
  * Replace tenor.com/view and giphy.com/gifs page links the model wrote itself with
  * verified direct GIF URLs, searching on the keywords carried in the link slug. Such
  * links are almost always invented and rarely resolve, so an unverified one must never
- * reach the channel. Direct CDN links (media.tenor.com, media.giphy.com) are already
- * usable and are left untouched.
+ * reach the channel - without an API key they are all stripped. Direct CDN links
+ * (media.tenor.com, media.giphy.com) are already usable and are left untouched.
  * @param text - Reply text that may contain GIF page links.
  * @param stripUnresolved - When true, links with no result are removed; when false they
  *   are left in place so the caller can detect the failure and re-roll.
+ * @param deadline - Epoch milliseconds after which no further lookups are made.
  * @returns The text with page links resolved, removed, or left pending.
  */
-export async function resolveGifLinks(text: string, stripUnresolved: boolean): Promise<string> {
-  if (!apiKey()) return text;
-
+export async function resolveGifLinks(
+  text: string,
+  stripUnresolved: boolean,
+  deadline = Date.now() + GIF_LOOKUP_BUDGET_MS,
+): Promise<string> {
   const matches = Array.from(text.matchAll(gifPageRe()), (m) => ({ full: m[0], slug: m[1] ?? "" }));
   if (!matches.length) return text;
+  if (!apiKey()) return tidy(text.replace(gifPageRe(), ""));
 
   const replacements = new Map<string, string | null>();
   for (const { full, slug } of matches) {
     if (replacements.has(full)) continue;
-    replacements.set(full, await searchGif(slugToQuery(slug)));
+    replacements.set(full, await searchGif(slugToQuery(slug), deadline));
   }
 
   let result = text;

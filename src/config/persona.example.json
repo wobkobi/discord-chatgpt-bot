@@ -1,5 +1,6 @@
 {
-  "comment": "Rename this file to persona.json to activate it.",
+  "comment": "Rename this file to persona.json to activate it. \"name\" is optional: the cloned user's display name, used in style samples (the bot's name when left out).",
   "cloneUserId": "1234567890",
+  "name": "Alice",
   "baseDescription": "Your persona description goes here."
 }

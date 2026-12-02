@@ -5,8 +5,18 @@
 import { getRequired } from "@/utils/env";
 import OpenAI from "openai";
 
-/** Per-request timeout: two minutes rather than the SDK's 10-minute default, so a stalled call fails fast. */
-const REQUEST_TIMEOUT_MS = 2 * 60 * 1000;
+/**
+ * Per-try timeout. A normal chat reply takes a few seconds, so a minute only cuts off a
+ * stalled connection; the SDK applies it to each try, not to the whole call.
+ */
+const REQUEST_TIMEOUT_MS = 60 * 1000;
+
+/**
+ * Retries the SDK makes itself on a connection error, timeout, 408, 409, 429 or 5xx, with
+ * backoff that honours retry-after. One more than the SDK default of 2, so a brief outage is
+ * ridden out rather than shown to the user; worst case is four tries at the timeout above.
+ */
+const MAX_RETRIES = 3;
 
 let _client: OpenAI | undefined;
 
@@ -20,6 +30,7 @@ export function getOpenAIClient(): OpenAI {
   _client ??= new OpenAI({
     apiKey: getRequired("OPENAI_API_KEY"),
     timeout: REQUEST_TIMEOUT_MS,
+    maxRetries: MAX_RETRIES,
   });
   return _client;
 }

@@ -29,6 +29,9 @@ try {
   );
 }
 
+/** Longest cooldown accepted: one day, well inside what setTimeout can schedule. */
+const MAX_COOLDOWN_SECONDS = 86_400;
+
 /**
  * Format a duration in seconds as a human-friendly string.
  * @param seconds - The duration in seconds to format.
@@ -58,12 +61,13 @@ export const data = new SlashCommandBuilder()
       .setName("time")
       .setDescription("Cooldown duration in seconds (0 to disable)")
       .setMinValue(0)
+      .setMaxValue(MAX_COOLDOWN_SECONDS)
       .setRequired(true),
   )
   .addBooleanOption((opt) =>
     opt
       .setName("peruser")
-      .setDescription("Apply cooldown per user instead of globally")
+      .setDescription("Apply cooldown per user instead of globally (defaults to current setting)")
       .setRequired(false),
   );
 
@@ -103,20 +107,22 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
   }
 
   const time = interaction.options.getNumber("time", true);
-  const perUser = interaction.options.getBoolean("peruser") ?? false;
 
-  if (time < 0) {
+  if (time < 0 || time > MAX_COOLDOWN_SECONDS) {
     await interaction.reply({
-      content: "⏱️ Cooldown time must be zero or positive.",
+      content: `⏱️ Cooldown time must be between 0 and ${MAX_COOLDOWN_SECONDS} seconds.`,
       flags: MessageFlags.Ephemeral,
     });
     return;
   }
 
-  const existing: GuildConfig = guildConfigs.get(guildId) ?? {
+  const previous = guildConfigs.get(guildId);
+  const existing: GuildConfig = previous ?? {
     cooldown: defaultCooldownConfig,
     interjectionRate: defaultInterjectionRate,
   };
+  // An omitted option keeps the guild's current scope rather than silently going global
+  const perUser = interaction.options.getBoolean("peruser") ?? existing.cooldown.perUserCooldown;
 
   const newConfig: GuildConfig = {
     cooldown: { useCooldown: time > 0, cooldownTime: time, perUserCooldown: perUser },
@@ -124,7 +130,20 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
   };
 
   guildConfigs.set(guildId, newConfig);
-  await saveGuildConfigs();
+  try {
+    await saveGuildConfigs();
+  } catch {
+    // Roll back so memory matches disk, unless another command has replaced it since
+    if (guildConfigs.get(guildId) === newConfig) {
+      if (previous) guildConfigs.set(guildId, previous);
+      else guildConfigs.delete(guildId);
+    }
+    await interaction.reply({
+      content: "⚠️ Could not save the new cooldown. Nothing was changed.",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
   logger.info(
     `[setcooldown] Guild ${guildId} cooldown updated: ${JSON.stringify(newConfig.cooldown)}`,
   );

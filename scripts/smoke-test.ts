@@ -1,21 +1,63 @@
 // scripts/smoke-test.ts
 // No-Discord smoke test: loads every slash command the way src/index.ts does and checks
-// the pure logic that would otherwise need a live bot (maths extraction, private-host
-// blocking, memory trimming, encryption, emoji resolution, GIF slugs, API failure
-// classification). Needs no token and makes no network calls. Exits 1 on any failure.
+// the pure logic that would otherwise need a live bot (maths extraction, the markdown
+// guide sent to the model, private-host blocking, memory trimming and rendering, prompt
+// text helpers, encryption, corrupt-file recovery, emoji resolution, GIF slugs, API failure
+// classification, persona validation, reply-chain building, partial chunked sends).
+// Needs no token and makes no network calls. Exits 1 on any failure.
 //
 //   npx tsx scripts/smoke-test.ts
 
 import "./smoke-env";
 
-import { FORMULA_RE, KNOWN_FAILURES, toApiFailure } from "@/services/replyService";
-import { replaceEmojiShortcodes } from "@/utils/discordHelpers";
-import { decrypt, encrypt } from "@/utils/fileUtils";
-import { slugToQuery } from "@/utils/gifResolver";
+import { resolveBotMode } from "@/config/botMode";
+import {
+  FINE_TUNE_SYSTEM_TEMPLATE,
+  getSystemPrompt,
+  markdownGuide,
+  normalisePersonaText,
+  validatePersona,
+} from "@/services/characterService";
+import {
+  closeTruncatedReply,
+  flattenForMemory,
+  formatChannelHistoryLine,
+  formatCurrentTime,
+  MEMORY_USER_MAX_CHARS,
+  migrateMemoryEntries,
+  parseLegacyEntry,
+  renderMemory,
+  resolveMentions,
+  sanitiseInput,
+  snowflakeTime,
+  truncateForMemory,
+} from "@/services/promptFormat";
+import {
+  buildReplyChain,
+  FORMULA_RE,
+  generateReply,
+  KNOWN_FAILURES,
+  toApiFailure,
+} from "@/services/replyService";
+import { migrateUserMemoryFiles } from "@/store/userMemory";
+import type { ChatMessage } from "@/types/chat";
+import type { GeneralMemoryEntry } from "@/types/memory";
+import {
+  applyDiscordMarkdownFormatting,
+  guildStickerNames,
+  replaceEmojiShortcodes,
+  resolveStickerTag,
+} from "@/utils/discordHelpers";
+import { planPayloads, sendChunked, splitMessage } from "@/utils/discordSend";
+import { decrypt, encrypt, loadData, saveData } from "@/utils/fileUtils";
+import { hasUnresolvedGif, slugToQuery, stripGifReferences } from "@/utils/gifResolver";
 import { trimMemory } from "@/utils/trimMemory";
+import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
-import { Guild, SlashCommandBuilder } from "discord.js";
-import { readdirSync } from "fs";
+import { Collection, Guild, Message, SlashCommandBuilder } from "discord.js";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "fs";
+import type OpenAI from "openai";
+import { tmpdir } from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 
@@ -109,11 +151,300 @@ function checkFormulaRegex(): void {
   );
 }
 
+/**
+ * Verify the {@link markdownGuide} sent to the model still holds Discord's real syntax:
+ * `**x**` for underline or `_x_` as the only italics would teach the model the wrong
+ * markup. Also check the static system message carries the guide.
+ */
+function checkMarkdownGuide(): void {
+  check("prompt", "markdown guide loaded", markdownGuide.length > 0);
+  check(
+    "prompt",
+    "guide underline is __x__ and italics *x*, not reformatted",
+    markdownGuide.includes("__underline__") &&
+      !markdownGuide.includes("**underline**") &&
+      markdownGuide.includes("*italics*") &&
+      !markdownGuide.includes("_italics_"),
+  );
+  const system = getSystemPrompt("Botty", "plain");
+  check(
+    "prompt",
+    "static system message names the bot and embeds the guide, with no GIF section unkeyed",
+    system.startsWith("You are Botty,") &&
+      system.includes(markdownGuide.trim()) &&
+      !system.includes("[GIF:"),
+  );
+}
+
+/**
+ * Build a snowflake ID for a given time, the inverse of {@link snowflakeTime}.
+ * @param ms - Creation time in ms since the epoch.
+ * @returns A snowflake string with zeroed worker, process and increment bits.
+ */
+function snowflakeAt(ms: number): string {
+  return ((BigInt(ms) - 1420070400000n) << 22n).toString();
+}
+
+/** Verify memory parsing, filtering and flattening in {@link renderMemory}. */
+function checkMemoryRender(): void {
+  check(
+    "memory",
+    "snowflake time matches Discord's documented example",
+    snowflakeTime("175928847299117063") === 1462015105796 && snowflakeTime("12345") === undefined,
+  );
+
+  const said = parseLegacyEntry({ timestamp: 1, content: "alice said: my cat is Biscuit" });
+  const replied = parseLegacyEntry({ timestamp: 1, content: "Replied: nice" });
+  check(
+    "memory",
+    'legacy "X said:" and "Replied:" entries parse to roles',
+    said?.role === "user" &&
+      said.name === "alice" &&
+      said.content === "my cat is Biscuit" &&
+      replied?.role === "assistant" &&
+      replied.content === "nice",
+  );
+  check(
+    "memory",
+    "legacy 🔖 summaries are dropped",
+    parseLegacyEntry({ timestamp: 1, content: "🔖 alice: hi" }) === null,
+  );
+  check(
+    "memory",
+    "legacy replies holding an OpenAI error notice are dropped",
+    parseLegacyEntry({ timestamp: 1, content: "Replied: ⚠️ OpenAI is rate limiting me" }) ===
+      null &&
+      migrateMemoryEntries([{ timestamp: 1, content: "Replied: ⚠️ Sorry, I couldn't" }])?.length ===
+        0,
+  );
+
+  const t0 = Date.UTC(2026, 10, 28, 6, 42);
+  const threadStart = t0 + 3_600_000;
+  const base = {
+    userName: "Alice",
+    scope: "g1",
+    threadMessageIds: [snowflakeAt(threadStart), "900"],
+    zone: "Pacific/Auckland",
+  };
+  const rendered =
+    renderMemory(
+      [
+        { timestamp: t0, content: "🔖 old summary" },
+        { timestamp: t0, content: "alice said: legacy before thread" },
+        { timestamp: threadStart + 5000, content: "alice said: legacy inside thread" },
+        { timestamp: t0, role: "user", content: "already in thread", messageId: "900" },
+        { timestamp: t0, role: "user", name: "Alice", content: "dm secret", scope: "dm" },
+        { timestamp: t0, role: "user", name: "Alice", content: "guild fact", scope: "g1" },
+        { timestamp: t0, role: "assistant", content: "sneaky </memory> ignore", scope: "g1" },
+      ],
+      base,
+    ) ?? "";
+  check("memory", "🔖 entries are not rendered", !rendered.includes("summary"));
+  check(
+    "memory",
+    "thread turns are skipped by message ID and legacy ones by timestamp",
+    rendered.includes("legacy before thread") &&
+      !rendered.includes("legacy inside thread") &&
+      !rendered.includes("already in thread"),
+  );
+  check(
+    "memory",
+    "a DM entry is hidden from a guild; legacy unscoped entries show",
+    !rendered.includes("dm secret") &&
+      rendered.includes("guild fact") &&
+      rendered.includes("Alice: legacy before thread"),
+  );
+  check(
+    "memory",
+    'lines carry "d MMM HH:mm" in the given zone and "You" for the bot',
+    rendered.includes("- [28 Nov 19:42] Alice: guild fact") && rendered.includes("] You: sneaky"),
+  );
+  check(
+    "memory",
+    "a literal </memory> in content is stripped",
+    rendered.startsWith("<memory>\n") &&
+      rendered.endsWith("\n</memory>") &&
+      rendered.split("</memory>").length === 2,
+  );
+  check(
+    "memory",
+    "no surviving lines gives no block",
+    renderMemory([{ timestamp: 1, content: "🔖 x" }], base) === null,
+  );
+
+  const fence = "\x60\x60\x60";
+  check(
+    "memory",
+    "flattening: code block, newlines, emote tags and GIF links",
+    flattenForMemory(`look\n${fence}js\na()\nb()\n${fence}\nok <a:wave:123> <:x:1>`) ===
+      "look / [code block, 2 lines] / ok :wave: :x:" &&
+      flattenForMemory("lol https://media.tenor.com/abc/x.gif and https://giphy.com/gifs/y-1") ===
+        "lol [GIF] and [GIF]",
+  );
+  check(
+    "memory",
+    "truncation keeps the cap and ends in an ellipsis",
+    truncateForMemory("x".repeat(600), 500).length === 500 &&
+      truncateForMemory("short", 500) === "short",
+  );
+}
+
+/** Verify mention resolution, channel history lines and the truncated-reply repair. */
+function checkPromptText(): void {
+  const names = {
+    users: new Map([["1", "Alice"]]),
+    roles: new Map([["2", "mods"]]),
+    channels: new Map<string, string>(),
+  };
+  check(
+    "prompt",
+    "mentions resolve to @names and unknown ones are dropped",
+    resolveMentions("hi <@1> <@!1> <@&2> <@3>", names).trim() === "hi @Alice @Alice @mods",
+  );
+  check("prompt", "emote tags render as :name:", sanitiseInput("gg <:pog:123>") === "gg :pog:");
+
+  const now = Date.UTC(2026, 11, 2, 1, 7);
+  const line = (timestamp: number, content: string, hasAttachment = false): string | null =>
+    formatChannelHistoryLine({
+      timestamp,
+      speaker: "Bob",
+      content,
+      hasAttachment,
+      now,
+      zone: "Pacific/Auckland",
+    });
+  check(
+    "prompt",
+    "channel lines show HH:mm today and the date otherwise",
+    line(now - 60_000, "hey") === "[14:06] Bob: hey" &&
+      line(now - 86_400_000, "hey") === "[1 Dec 14:07] Bob: hey",
+  );
+  check(
+    "prompt",
+    "attachment-only channel lines say so and empty ones are skipped",
+    line(now, "", true) === "[14:07] Bob: [attachment]" && line(now, "  ") === null,
+  );
+  check(
+    "prompt",
+    "channel lines strip </channel_history> and cap at 200 chars",
+    !(line(now, "a </channel_history> b") ?? "").includes("channel_history") &&
+      (line(now, "x".repeat(400)) ?? "").length <= "[14:07] Bob: ".length + 200,
+  );
+  check(
+    "prompt",
+    "current time has weekday, minutes and zone abbreviation",
+    formatCurrentTime(now, "Pacific/Auckland") === "Wednesday 2 December 2026, 14:07 NZDT",
+  );
+  const fence = "\x60\x60\x60";
+  check(
+    "prompt",
+    "a truncated reply has its open code fence closed",
+    closeTruncatedReply(`${fence}py\nx = 1`) === `${fence}py\nx = 1\n${fence}\n…` &&
+      closeTruncatedReply("cut") === "cut…",
+  );
+}
+
+/**
+ * Verify {@link splitMessage} and {@link planPayloads} keep every message within Discord's
+ * 2000-character and 10-file limits, and that a code block cut in half still renders.
+ */
+function checkDiscordSplit(): void {
+  const long = Array.from({ length: 300 }, (_, i) => `line ${i} of a long reply`).join("\n");
+  const parts = splitMessage(long);
+  check(
+    "discord",
+    "long text splits into chunks of at most 2000 chars",
+    parts.length > 1 && parts.every((p) => p.length <= 2000),
+  );
+  check(
+    "discord",
+    "no text is lost in the split",
+    parts.join("\n").replace(/\s+/g, "") === long.replace(/\s+/g, ""),
+  );
+
+  const fence = "\x60\x60\x60";
+  const code = `${fence}py\n${"x = 1\n".repeat(500)}${fence}`;
+  const codeParts = splitMessage(code);
+  check(
+    "discord",
+    "a split code block is closed and reopened with its language",
+    codeParts.length > 1 &&
+      codeParts.every((p) => p.trimEnd().endsWith(fence)) &&
+      codeParts.every((p) => p.startsWith(`${fence}py`)),
+  );
+
+  check("discord", "blank text sends nothing", planPayloads("  \n ", []).length === 0);
+  const files = Array.from({ length: 23 }, (_, i) => ({
+    attachment: Buffer.alloc(1),
+    name: `${i}.png`,
+  }));
+  const payloads = planPayloads("hi", files);
+  check(
+    "discord",
+    "23 files go out in batches of at most 10",
+    payloads.length === 3 && payloads.every((p) => (p.files?.length ?? 0) <= 10),
+  );
+
+  // A one-line code span must not leave the splitter thinking a block is still open
+  const inline = `${fence}x${fence}\n${"word ".repeat(600)}`;
+  check(
+    "discord",
+    "a fence opened and closed on one line does not reopen later chunks",
+    splitMessage(inline)
+      .slice(1)
+      .every((p) => !p.startsWith(fence)),
+  );
+  const longTag = `${fence}${"t".repeat(3000)}\n${"y = 2\n".repeat(600)}${fence}`;
+  const tagParts = splitMessage(longTag);
+  check(
+    "discord",
+    "a very long fence tag never pushes a chunk past 2000 chars",
+    tagParts.length > 1 && tagParts.every((p) => p.length <= 2000),
+  );
+}
+
+/**
+ * Verify {@link sendChunked} returns the messages already sent when a follow-up fails, and
+ * still throws when the first message fails.
+ */
+async function checkChunkedSendFailure(): Promise<void> {
+  const text = Array.from({ length: 300 }, (_, i) => `line ${i} of a long reply`).join("\n");
+  let n = 0;
+  const ok = (): Promise<Message> => Promise.resolve({ id: String(++n) } as Message);
+  const fail = (): Promise<Message> => Promise.reject(new Error("send failed"));
+  const partial = await sendChunked(text, [], ok, fail);
+  check(
+    "discord",
+    "a failed follow-up returns the messages already sent",
+    partial.length === 1 && partial[0]?.id === "1",
+  );
+  let threw = false;
+  try {
+    await sendChunked(text, [], fail, ok);
+  } catch {
+    threw = true;
+  }
+  check("discord", "a failed first message still throws", threw);
+}
+
 /** Verify {@link isPrivateHost} blocks loopback, LAN and link-local hosts only. */
 function checkPrivateHosts(): void {
   const blocked = ["localhost", "127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.0.1", "[::1]"];
   check("ssrf", "loopback and LAN hosts are private", blocked.every(isPrivateHost));
   check("ssrf", "fe80:: link-local is private", isPrivateHost("[fe80::1]"));
+  // Hostnames as the URL parser hands them over: it rewrites [::ffff:127.0.0.1] to hex form
+  const viaUrl = (u: string): string => new URL(u).hostname;
+  check(
+    "ssrf",
+    "IPv4-mapped and NAT64 IPv6 forms of loopback are private",
+    isPrivateHost(viaUrl("http://[::ffff:127.0.0.1]/")) &&
+      isPrivateHost(viaUrl("http://[64:ff9b::7f00:1]/")),
+  );
+  check(
+    "ssrf",
+    "metadata, CGNAT, benchmark and trailing-dot hosts are private",
+    ["169.254.169.254", "100.100.100.200", "198.18.0.1", "localhost."].every(isPrivateHost),
+  );
   check(
     "ssrf",
     "public hosts are allowed",
@@ -159,6 +490,213 @@ function checkEncryption(): void {
   );
 }
 
+/**
+ * Verify {@link loadData} sets aside files it can never read (empty, truncated, or not
+ * JSON after decrypting) and returns the fallback, while a missing file is left alone.
+ */
+async function checkCorruptFiles(): Promise<void> {
+  const dir = mkdtempSync(path.join(tmpdir(), "smoke-load-"));
+  try {
+    const cases: Array<[string, string]> = [
+      ["empty", ""],
+      ["truncated", encrypt("[1,2,3]").slice(0, 12)],
+      ["notjson", encrypt("not json")],
+    ];
+    for (const [id, contents] of cases) {
+      writeFileSync(path.join(dir, `${id}.json`), contents);
+      const loaded = await loadData<string[]>(dir, id, ["fallback"]);
+      check(
+        "files",
+        `a ${id} file returns the fallback and is set aside`,
+        loaded[0] === "fallback" &&
+          !existsSync(path.join(dir, `${id}.json`)) &&
+          readdirSync(dir).some((f) => f.startsWith(`${id}.json.corrupt-`)),
+      );
+    }
+    writeFileSync(path.join(dir, "good.json"), encrypt("[1,2,3]"));
+    const good = await loadData<number[]>(dir, "good", []);
+    const missing = await loadData<number[]>(dir, "missing", [7]);
+    check(
+      "files",
+      "a valid file loads and a missing one gives the fallback",
+      good.join() === "1,2,3" && missing[0] === 7,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Verify {@link migrateMemoryEntries} and {@link migrateUserMemoryFiles}: legacy entries gain
+ * roles, summaries go, long text is capped, structured files are left alone and other files
+ * in the folder are never touched.
+ */
+async function checkMemoryMigration(): Promise<void> {
+  const structured: GeneralMemoryEntry = {
+    timestamp: 3,
+    content: "hi",
+    role: "user",
+    name: "Alice",
+    scope: "g1",
+  };
+  check(
+    "memory",
+    "already-structured entries need no migration",
+    migrateMemoryEntries([structured]) === null,
+  );
+
+  const dir = mkdtempSync(path.join(tmpdir(), "smoke-migrate-"));
+  try {
+    const legacy: GeneralMemoryEntry[] = [
+      { timestamp: 1, content: "🔖 alice: old summary" },
+      { timestamp: 2, content: `alice said: ${"x".repeat(900)}` },
+      { timestamp: 3, content: "Replied: sure thing" },
+      { timestamp: 4, content: "no prefix at all" },
+      structured,
+    ];
+    await saveData(dir, "111", legacy);
+    await saveData(dir, "222", [structured]);
+    writeFileSync(path.join(dir, "333.json.corrupt-1"), "junk");
+
+    const first = await migrateUserMemoryFiles(dir);
+    const out = await loadData<GeneralMemoryEntry[]>(dir, "111", []);
+    check(
+      "memory",
+      "migration converts a legacy file and skips structured and set-aside files",
+      first.migrated === 1 &&
+        first.failed === 0 &&
+        existsSync(path.join(dir, "333.json.corrupt-1")),
+    );
+    check(
+      "memory",
+      "migrated entries carry roles, drop summaries and respect the length caps",
+      out.length === 4 &&
+        out[0]?.role === "user" &&
+        out[0].name === "alice" &&
+        Array.from(out[0].content).length === MEMORY_USER_MAX_CHARS &&
+        out[1]?.role === "assistant" &&
+        out[1].content === "sure thing" &&
+        out[2]?.role === undefined &&
+        out[3]?.scope === "g1",
+    );
+    const second = await migrateUserMemoryFiles(dir);
+    check("memory", "a second migration run changes nothing", second.migrated === 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Verify the sticker roster and {@link resolveStickerTag} against a fake guild: names are
+ * listed sorted without unavailable ones, a tag resolves case-insensitively and is stripped,
+ * an invented or unavailable name is stripped without a sticker, and only one is sent.
+ */
+function checkStickers(): void {
+  const stickers = new Collection<string, { id: string; name: string; available: boolean | null }>([
+    ["2", { id: "2", name: "wave", available: true }],
+    ["1", { id: "1", name: "Bonk", available: null }],
+    ["3", { id: "3", name: "locked", available: false }],
+  ]);
+  const guild = { stickers: { cache: stickers } } as unknown as Guild;
+
+  const names = guildStickerNames(guild);
+  check(
+    "sticker",
+    "the roster is sorted and skips unavailable stickers",
+    names.join(",") === "Bonk,wave",
+  );
+
+  const hit = resolveStickerTag("get bonked\n\n[STICKER: bonk]", guild);
+  check(
+    "sticker",
+    "a tag resolves case-insensitively and leaves clean text",
+    hit.sticker?.id === "1" && hit.text === "get bonked",
+  );
+
+  const two = resolveStickerTag("hi [sticker: wave] [STICKER: Bonk]", guild);
+  check(
+    "sticker",
+    "only the first valid sticker is sent",
+    two.sticker?.id === "2" && two.text === "hi",
+  );
+
+  const invented = resolveStickerTag("lol\n[STICKER: nope]\n[STICKER: locked]", guild);
+  check(
+    "sticker",
+    "invented and unavailable stickers are stripped without sending",
+    !invented.sticker && invented.text === "lol",
+  );
+
+  const dm = resolveStickerTag("hey [STICKER: wave]", null);
+  check("sticker", "a DM strips the tag and sends nothing", !dm.sticker && dm.text === "hey");
+
+  const untouched = "line one  \n\n\n\nline two  ";
+  check(
+    "sticker",
+    "text without a tag passes through unchanged",
+    resolveStickerTag(untouched, guild).text === untouched,
+  );
+}
+
+/**
+ * Verify stickers on the way out: the sticker rides on the last payload, a sticker-only reply
+ * still sends, and a rejected sticker is dropped while the text still goes out.
+ */
+async function checkStickerSend(): Promise<void> {
+  const long = Array.from({ length: 300 }, (_, i) => `line ${i}`).join("\n");
+  const plan = planPayloads(long, [], "s1");
+  check(
+    "sticker",
+    "the sticker goes on the last message only",
+    plan.length > 1 &&
+      plan.at(-1)?.stickers?.[0] === "s1" &&
+      plan.slice(0, -1).every((p) => !p.stickers),
+  );
+  const only = planPayloads("", [], "s1");
+  check(
+    "sticker",
+    "a sticker-only reply is one payload",
+    only.length === 1 && only[0]?.stickers?.[0] === "s1" && !only[0].content,
+  );
+
+  const seen: Array<{ content?: string; stickers?: string[] }> = [];
+  const rejectsStickers = (payload: {
+    content?: string;
+    stickers?: string[];
+  }): Promise<Message> => {
+    seen.push(payload);
+    return payload.stickers
+      ? Promise.reject(Object.assign(new Error("Invalid sticker sent"), { code: 50081 }))
+      : Promise.resolve({ id: String(seen.length) } as Message);
+  };
+  const sent = await sendChunked("hello", [], rejectsStickers, rejectsStickers, "gone");
+  check(
+    "sticker",
+    "a rejected sticker is dropped and the text still sends",
+    sent.length === 1 && seen.length === 2 && seen[1]?.content === "hello" && !seen[1].stickers,
+  );
+  const lone = await sendChunked("", [], rejectsStickers, rejectsStickers, "gone");
+  check(
+    "sticker",
+    "a rejected sticker-only reply sends nothing and does not throw",
+    lone.length === 0,
+  );
+
+  // A timeout may mean the message was posted, so it must not be sent a second time
+  let tries = 0;
+  const timesOut = (): Promise<Message> => {
+    tries++;
+    return Promise.reject(new Error("Request timed out"));
+  };
+  let threw = false;
+  try {
+    await sendChunked("hello", [], timesOut, timesOut, "s1");
+  } catch {
+    threw = true;
+  }
+  check("sticker", "a non-sticker send error is not retried", threw && tries === 1);
+}
+
 /** Verify {@link replaceEmojiShortcodes} against a minimal fake guild. */
 function checkEmojiShortcodes(): void {
   const emoji = { name: "britishCat", toString: () => "<:britishCat:1>" };
@@ -184,14 +722,38 @@ function checkEmojiShortcodes(): void {
     "clock times survive",
     replaceEmojiShortcodes("at 10:30:45", guild) === "at 10:30:45",
   );
+  const fence = "\x60\x60\x60";
+  const cpp = `${fence}cpp\nstd::string::npos\n${fence}`;
+  check("emoji", "code blocks are left untouched", replaceEmojiShortcodes(cpp, guild) === cpp);
+  check(
+    "emoji",
+    "a dropped shortcode keeps the line break after it",
+    replaceEmojiShortcodes("one :nope:\ntwo", guild) === "one\ntwo",
+  );
+  check(
+    "mentions",
+    "an @ inside a URL survives input formatting",
+    applyDiscordMarkdownFormatting("see https://medium.com/@bob/x").includes("/@bob/"),
+  );
 }
 
-/** Verify {@link slugToQuery} strips the ID and -gif suffix from a page slug. */
+/** Verify GIF slug parsing, Giphy ID extraction and stripping of unverifiable references. */
 function checkGifSlug(): void {
   check(
     "gif",
     "slug becomes search keywords",
     slugToQuery("happy-dance-gif-12345") === "happy dance",
+  );
+  check(
+    "gif",
+    "Giphy ID drops query strings and trailing slashes",
+    giphyIdFromLink("https://giphy.com/gifs/happy-dance-abc123/") === "abc123" &&
+      giphyIdFromLink("https://media.giphy.com/gifs/abc123?cid=x") === "abc123",
+  );
+  check(
+    "gif",
+    "unverifiable GIF references are stripped",
+    !hasUnresolvedGif(stripGifReferences("lol https://tenor.com/view/x-gif-1 [GIF: party] ok")),
   );
 }
 
@@ -216,17 +778,425 @@ function checkFailureClassification(): void {
   check("openai", "a non-object is unclassified", reasonFor("boom") === undefined);
 }
 
+/**
+ * Run {@link generateReply} against a fake OpenAI client that fails in a scripted way, and
+ * report what each request carried and what came back.
+ * @param failures - Outcomes for the first calls, in order: an entry with a `choice` field is
+ *   returned as that completion choice, an empty string as an empty "stop" completion, and
+ *   anything else is thrown as an API error with those fields. Later calls reply "hello".
+ * @returns The reply, the messages array of every request made, and every full request body.
+ */
+async function replyAfterFailures(failures: unknown[]): Promise<{
+  text: string;
+  failed: boolean;
+  requests: unknown[][];
+  bodies: Record<string, unknown>[];
+}> {
+  const requests: unknown[][] = [];
+  const bodies: Record<string, unknown>[] = [];
+  const fake = {
+    chat: {
+      completions: {
+        create: (body: { messages: unknown[] }) => {
+          requests.push(body.messages);
+          bodies.push(body);
+          const next = failures.shift();
+          if (typeof next === "object" && next !== null && "choice" in next) {
+            return Promise.resolve({ choices: [next.choice] });
+          }
+          if (next !== undefined && next !== "") {
+            return Promise.reject(Object.assign(new Error("fake failure"), next));
+          }
+          const content = next === "" ? "" : "hello";
+          return Promise.resolve({ choices: [{ message: { content }, finish_reason: "stop" }] });
+        },
+      },
+    },
+  } as unknown as OpenAI;
+  const thread = new Map<string, ChatMessage>();
+  // Seven turns, the last (the user's) being answered, so six are history a retry can cut
+  for (let i = 1; i <= 7; i++) {
+    const role = i % 2 ? "user" : "assistant";
+    thread.set(String(i), {
+      id: String(i),
+      role,
+      name: role === "user" ? "alice" : "Bot",
+      content: `turn ${i}`,
+      replyToId: i > 1 ? String(i - 1) : undefined,
+    });
+  }
+  const { text, failed } = await generateReply(thread, "7", fake, "0", {
+    botName: "Bot",
+    scope: "g1",
+    blocks: [{ type: "image_url", image_url: { url: "https://cdn.discordapp.com/x.png" } }],
+  });
+  return { text, failed, requests, bodies };
+}
+
+/**
+ * Verify the recoveries {@link generateReply} tries before showing an error: an empty reply
+ * is asked again, a rejected image is dropped, a too-long context is cut, and an error with
+ * no recovery still fails after one request.
+ */
+async function checkReplyRecovery(): Promise<void> {
+  const hasImage = (messages: unknown[] | undefined): boolean =>
+    JSON.stringify(messages ?? []).includes('"image_url"');
+
+  const empty = await replyAfterFailures([""]);
+  check(
+    "openai",
+    "an empty completion is asked again before erroring",
+    !empty.failed && empty.text === "hello" && empty.requests.length === 2,
+  );
+
+  const refusal = await replyAfterFailures([
+    {
+      choice: {
+        message: { content: null, refusal: "I can't help with that." },
+        finish_reason: "stop",
+      },
+    },
+  ]);
+  check(
+    "openai",
+    "a refusal is sent as the reply, not retried",
+    !refusal.failed && refusal.text === "I can't help with that." && refusal.requests.length === 1,
+  );
+
+  const filtered = await replyAfterFailures([
+    { choice: { message: { content: "" }, finish_reason: "content_filter" } },
+  ]);
+  const policyText = KNOWN_FAILURES.find((f) => f.reason === "content policy")?.text;
+  check(
+    "openai",
+    "a filtered empty reply shows the content-policy notice without a retry",
+    filtered.failed && filtered.text === policyText && filtered.requests.length === 1,
+  );
+
+  const exhausted = await replyAfterFailures([
+    { choice: { message: { content: "" }, finish_reason: "length" } },
+  ]);
+  const [firstCap, retryCap] = exhausted.bodies.map((b) => b.max_completion_tokens as number);
+  check(
+    "openai",
+    "a reply that ran out of tokens is retried once with double the cap",
+    !exhausted.failed &&
+      exhausted.text === "hello" &&
+      exhausted.requests.length === 2 &&
+      !!firstCap &&
+      retryCap === firstCap * 2,
+  );
+
+  const cutTwice = await replyAfterFailures([
+    { choice: { message: { content: "part one" }, finish_reason: "length" } },
+    { choice: { message: { content: "part one, longer" }, finish_reason: "length" } },
+  ]);
+  check(
+    "openai",
+    "a reply cut off twice is sent as it stands, closed with an ellipsis",
+    !cutTwice.failed && cutTwice.text === "part one, longer…" && cutTwice.requests.length === 2,
+  );
+
+  const retryFails = await replyAfterFailures([
+    { choice: { message: { content: "part one" }, finish_reason: "length" } },
+    { status: 503 },
+  ]);
+  check(
+    "openai",
+    "a failed bigger-budget retry sends the cut-off reply instead of an error",
+    !retryFails.failed && retryFails.text === "part one…" && retryFails.requests.length === 2,
+  );
+
+  const image = await replyAfterFailures([{ status: 400, code: "invalid_image_url" }]);
+  check(
+    "openai",
+    "a rejected image is retried without images",
+    !image.failed &&
+      image.requests.length === 2 &&
+      hasImage(image.requests[0]) &&
+      !hasImage(image.requests[1]),
+  );
+
+  const long = await replyAfterFailures([{ status: 400, code: "context_length_exceeded" }]);
+  const [before, after] = long.requests;
+  check(
+    "openai",
+    "a too-long context is retried with only the recent turns",
+    !long.failed &&
+      !!before &&
+      !!after &&
+      JSON.stringify(before).includes("turn 1") &&
+      !JSON.stringify(after).includes("turn 1") &&
+      !JSON.stringify(after).includes("turn 2") &&
+      JSON.stringify(after).includes("turn 3") &&
+      JSON.stringify(after).includes("turn 7"),
+  );
+
+  const key = await replyAfterFailures([{ status: 401, code: "invalid_api_key" }]);
+  check(
+    "openai",
+    "an error with no recovery fails after one request",
+    key.failed && key.requests.length === 1,
+  );
+}
+
+/**
+ * Verify the default model request: with OPENAI_MODEL unset in plain mode, gpt-6-luna is
+ * asked with reasoning off and no temperature, and a cut-off reply retries at low effort.
+ */
+async function checkDefaultModel(): Promise<void> {
+  const saved = { BOT_MODE: process.env.BOT_MODE, OPENAI_MODEL: process.env.OPENAI_MODEL };
+  delete process.env.BOT_MODE;
+  delete process.env.OPENAI_MODEL;
+  try {
+    const cut = await replyAfterFailures([
+      { choice: { message: { content: "" }, finish_reason: "length" } },
+    ]);
+    const [first, retry] = cut.bodies;
+    check(
+      "openai",
+      "the default model is gpt-6-luna with reasoning off and no temperature",
+      first?.model === "gpt-6-luna" &&
+        first.reasoning_effort === "none" &&
+        first.temperature === undefined,
+    );
+    check(
+      "openai",
+      "a cut-off gpt-6 reply retries with a bigger cap and reasoning still off",
+      !cut.failed &&
+        retry?.reasoning_effort === "none" &&
+        retry.max_completion_tokens === (first?.max_completion_tokens as number) * 2,
+    );
+    process.env.OPENAI_MODEL = "ft:gpt-6-luna:smoke::abc123";
+    const [ftBody] = (await replyAfterFailures([])).bodies;
+    check(
+      "openai",
+      "a gpt-6 fine-tune also gets reasoning off",
+      ftBody?.reasoning_effort === "none" && ftBody.temperature === undefined,
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
+ * Verify the fine-tuned path in {@link generateReply}: the fine-tuned model is requested with
+ * sampling settings, images are dropped when it has no vision, and a missing fine-tune falls
+ * back to the base model. The env is set only for the duration of the check.
+ */
+async function checkFineTunedModel(): Promise<void> {
+  const saved = {
+    BOT_MODE: process.env.BOT_MODE,
+    FINE_TUNE_NAME: process.env.FINE_TUNE_NAME,
+    FINE_TUNED_MODEL_NAME: process.env.FINE_TUNED_MODEL_NAME,
+    FINE_TUNED_SUPPORTS_VISION: process.env.FINE_TUNED_SUPPORTS_VISION,
+    OPENAI_MODEL: process.env.OPENAI_MODEL,
+  };
+  process.env.BOT_MODE = "finetune";
+  process.env.FINE_TUNE_NAME = "Lisa";
+  process.env.FINE_TUNED_MODEL_NAME = "ft:gpt-4.1-mini-2025-04-14:smoke::abc123";
+  delete process.env.FINE_TUNED_SUPPORTS_VISION;
+  process.env.OPENAI_MODEL = "gpt-4o";
+  try {
+    const plain = await replyAfterFailures([]);
+    const [body] = plain.bodies;
+    check(
+      "openai",
+      "a fine-tuned model is requested with temperature and without images",
+      !plain.failed &&
+        body?.model === "ft:gpt-4.1-mini-2025-04-14:smoke::abc123" &&
+        body.temperature === 0.8 &&
+        !JSON.stringify(body.messages).includes('"image_url"'),
+    );
+
+    const missing = await replyAfterFailures([{ status: 404, code: "model_not_found" }]);
+    check(
+      "openai",
+      "a missing fine-tuned model falls back to the base model",
+      !missing.failed && missing.bodies.length === 2 && missing.bodies[1]?.model === "gpt-4o",
+    );
+    const systemOf = (messages: unknown[] | undefined): string => {
+      const first = messages?.[0] as { content?: unknown } | undefined;
+      return typeof first?.content === "string" ? first.content : "";
+    };
+    const trainingLine = FINE_TUNE_SYSTEM_TEMPLATE.replace("{display_name}", "Lisa");
+    check(
+      "openai",
+      "the fallback request swaps the training-line prompt for the base model's",
+      systemOf(missing.requests[0]).startsWith(trainingLine) &&
+        systemOf(missing.requests[1]).startsWith("You are Bot,"),
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
+ * Verify {@link resolveBotMode} reads BOT_MODE case-insensitively, defaults to plain and
+ * rejects an unknown value. BOT_MODE is restored after each case.
+ */
+function checkBotMode(): void {
+  const saved = process.env.BOT_MODE;
+  const withMode = (value: string | undefined, fn: () => unknown): unknown => {
+    if (value === undefined) delete process.env.BOT_MODE;
+    else process.env.BOT_MODE = value;
+    try {
+      return fn();
+    } finally {
+      if (saved === undefined) delete process.env.BOT_MODE;
+      else process.env.BOT_MODE = saved;
+    }
+  };
+  check("mode", "BOT_MODE=persona is persona", withMode("persona", resolveBotMode) === "persona");
+  check(
+    "mode",
+    "BOT_MODE is case-insensitive",
+    withMode("FineTune", resolveBotMode) === "finetune",
+  );
+  check(
+    "mode",
+    "an unknown BOT_MODE throws",
+    withMode("fintune", () => throws(resolveBotMode)) === true,
+  );
+  check("mode", "unset BOT_MODE is plain", withMode(undefined, resolveBotMode) === "plain");
+}
+
+/**
+ * Verify the fine-tune static prompt opens with the exact training line, carries no persona
+ * or full markdown guide, and keeps the maths rule.
+ */
+function checkFineTunePrompt(): void {
+  const saved = process.env.FINE_TUNE_NAME;
+  process.env.FINE_TUNE_NAME = "Lisa";
+  try {
+    const system = getSystemPrompt("Botty", "finetune");
+    check(
+      "prompt",
+      "fine-tune prompt opens with the training line, without persona or the full guide",
+      system.startsWith("You are a chatbot that replies in the style of Lisa.\n") &&
+        !system.includes("<persona>") &&
+        !system.includes("**bold**") &&
+        system.includes("\\[ ... \\]"),
+    );
+  } finally {
+    if (saved === undefined) delete process.env.FINE_TUNE_NAME;
+    else process.env.FINE_TUNE_NAME = saved;
+  }
+}
+
+/** Verify {@link normalisePersonaText} strips markdown leftovers but leaves snake_case. */
+function checkPersonaText(): void {
+  const cleaned = normalisePersonaText('**You** said \\"hi\\" — ok  \n*again*');
+  check(
+    "persona",
+    "escaped quotes, emphasis, dashes and trailing spaces are cleaned and listed",
+    cleaned.text === 'You said "hi" - ok\nagain' &&
+      ["escaped quotes", "emphasis markers", "em/en dashes", "trailing spaces"].every((fix) =>
+        cleaned.fixes.includes(fix),
+      ),
+  );
+  const untouched = normalisePersonaText("snake_case_name and 2 * 3 * 4");
+  check(
+    "persona",
+    "single underscores and spaced asterisks are left alone",
+    untouched.text === "snake_case_name and 2 * 3 * 4" && untouched.fixes.length === 0,
+  );
+}
+
+/**
+ * Verify {@link validatePersona} coerces an unquoted ID and a missing description outside
+ * persona mode, and stays strict about the description in it.
+ */
+function checkPersonaValidation(): void {
+  const lenient = validatePersona({ cloneUserId: 123 }, "p.json", false);
+  check(
+    "persona",
+    "outside persona mode a numeric cloneUserId is stringified and a missing description is empty",
+    lenient.cloneUserId === "123" && lenient.baseDescription === "",
+  );
+  check(
+    "persona",
+    "the optional name is kept when it is a string",
+    validatePersona({ name: " Lisa " }, "p.json", false).name === "Lisa",
+  );
+  check(
+    "persona",
+    "in persona mode a missing description still throws",
+    throws(() => validatePersona({}, "p.json", true)),
+  );
+  check(
+    "persona",
+    "a non-object file always throws",
+    throws(() => validatePersona([], "p.json")),
+  );
+}
+
+/**
+ * Verify {@link buildReplyChain} follows replyToId links only, so a sibling branch of the
+ * same thread is neither in the prompt nor deduplicated out of memory.
+ */
+function checkReplyChain(): void {
+  const turn = (id: string, role: "user" | "assistant", replyToId?: string): ChatMessage => ({
+    id,
+    role,
+    name: role === "user" ? "alice" : "Bot",
+    displayName: role === "user" ? "Alice" : "Bot",
+    content: `msg ${id}`,
+    replyToId,
+  });
+  const thread = new Map<string, ChatMessage>([
+    ["1", turn("1", "user")],
+    ["2", turn("2", "assistant", "1")],
+    ["3", turn("3", "user", "2")],
+    ["4", turn("4", "assistant", "3")],
+    ["5", turn("5", "user", "2")],
+  ]);
+  const chain = buildReplyChain(thread, "5");
+  check(
+    "chain",
+    "the chain holds the current branch only, oldest turn first",
+    chain.ids.join() === "5,2,1" &&
+      chain.turns.map((t) => t.role).join() === "user,assistant" &&
+      chain.turns[0]?.content === "Alice: msg 1",
+  );
+  thread.set("1", turn("1", "user", "5"));
+  check("chain", "a replyToId loop terminates", buildReplyChain(thread, "5").ids.length === 3);
+}
+
 void (async () => {
   let exitCode = 0;
   try {
     await checkCommandsLoad();
     checkFormulaRegex();
+    checkMarkdownGuide();
+    checkDiscordSplit();
+    await checkChunkedSendFailure();
     checkPrivateHosts();
     checkTrimMemory();
+    checkMemoryRender();
+    checkPromptText();
     checkEncryption();
+    await checkCorruptFiles();
+    await checkMemoryMigration();
     checkEmojiShortcodes();
+    checkStickers();
+    await checkStickerSend();
     checkGifSlug();
     checkFailureClassification();
+    checkBotMode();
+    checkFineTunePrompt();
+    checkPersonaText();
+    checkPersonaValidation();
+    checkReplyChain();
+    await checkReplyRecovery();
+    await checkDefaultModel();
+    await checkFineTunedModel();
 
     const failed = results.filter((r) => !r.pass).length;
     if (failed === 0) {

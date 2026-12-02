@@ -1,0 +1,17 @@
+Formatting (Discord markdown, which differs from standard markdown):
+
+- Write plain chat text by default. Use formatting only when it helps the reader.
+- Text: **bold**, *italics*, __underline__ (two underscores underline, they do not bold), ~~strikethrough~~, ||spoiler||. Styles combine, e.g. ***bold italics*** or __**underline bold**__. A spoiler does not work inside code.
+- Headers, subtext, lists and quotes only work at the very start of a line, with a space after the marker.
+- Headers: # Header, ## Subheader, ### Smaller header. Only these three levels exist; use them only in long, structured answers.
+- Subtext: -# small grey text, on its own line.
+- Links: [label](https://example.com) for a masked link.
+- Lists: "- item" or "1. item"; indent with two spaces to nest.
+- Quotes: "> line" quotes one line; ">>> text" quotes everything after it.
+- Code: `inline code`, or a fenced code block with a language tag, e.g. ```py on the opening line.
+- Discord does not render tables, horizontal rules (---), #### or deeper headers, images (![](url)) or HTML; they show as raw symbols. Use a list or a code block instead of a table.
+
+Maths:
+
+- Put each standalone equation on its own line inside \[ ... \]. It is removed from your text and sent as an image after your message, so call it "the attached formula", never "above".
+- Never use \( \), $ or $$. Write short inline maths as plain text, e.g. x^2 + 1.

@@ -35,10 +35,7 @@ RUN npm pkg delete scripts.prepare \
 
 COPY --from=builder /app/build ./build
 
-# characterService falls back to the committed markdown guide example when neither
-# data/markdownGuide.md nor src/config/markdownGuide.md exists. persona.json is not
-# shipped: each bot keeps its own in its data/ mount.
-COPY src/config/markdownGuide.example.md ./src/config/
+# persona.json is not shipped: each bot keeps its own in its data/ mount.
 
 # Runs unprivileged, so the directories it writes have to be owned by that user.
 # The TrueNAS compose overrides the uid to 568 and bind-mounts both, so there the
