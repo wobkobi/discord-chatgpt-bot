@@ -492,11 +492,11 @@ async function replyInThread(
     convIds.set(part.id, threadId);
     if (part.id !== first.id) aliases.set(part.id, first.id);
   }
-  // The sticker is noted in the text so the model sees what it sent and does not repeat it
-  const recorded = sticker
-    ? `${output}
-[sticker: ${sticker.name}]`.trim()
-    : output;
+  // The sticker is noted in the text so the model sees what it sent and does not repeat it.
+  // Only when it actually went out: a rejected sticker is dropped on send, and noting it
+  // anyway would keep a dead name in history for the model to pick again.
+  const stickerSent = !!sticker && (sent.at(-1)?.stickers.size ?? 0) > 0;
+  const recorded = stickerSent ? `${output}\n[sticker: ${sticker.name}]`.trim() : output;
   conversation.messages.set(first.id, {
     ...createChatMessage(first, "assistant", botName),
     content: recorded,

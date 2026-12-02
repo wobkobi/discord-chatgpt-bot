@@ -156,14 +156,32 @@ export function planPayloads(
   return payloads;
 }
 
+/** Discord's "Invalid sticker sent" error code. */
+const INVALID_STICKER_CODE = 50081;
+
+/** Discord's "Invalid form body" error code, used when a sticker ID fails validation. */
+const INVALID_FORM_BODY_CODE = 50035;
+
 /**
- * Send one payload, and if it carried a sticker and failed, try once more without it. A
+ * Whether a send failed because of the sticker. Only these are retried: after a timeout or
+ * a 5xx the message may already be posted, and a blind retry would post it twice.
+ * @param err - Error thrown by the send.
+ * @returns True when Discord rejected the sticker itself.
+ */
+function isStickerError(err: unknown): boolean {
+  const { code, rawError } = (err ?? {}) as { code?: unknown; rawError?: unknown };
+  if (code === INVALID_STICKER_CODE) return true;
+  return code === INVALID_FORM_BODY_CODE && JSON.stringify(rawError ?? "").includes("sticker");
+}
+
+/**
+ * Send one payload, and if Discord rejected its sticker, try once more without it. A
  * sticker can be deleted or lose its boost slot between the prompt and the send, and that
  * should cost the sticker, not the reply. A sticker-only payload has nothing left to send.
  * @param send - Sender for this payload.
  * @param payload - Payload to send.
  * @returns The sent message, or null when only a sticker was dropped.
- * @throws The send error when the payload had no sticker, or the retry also failed.
+ * @throws The send error when it was not about the sticker, or the retry also failed.
  */
 async function sendWithStickerFallback(
   send: (payload: SendPayload) => Promise<Message>,
@@ -173,7 +191,8 @@ async function sendWithStickerFallback(
   try {
     return await send(payload);
   } catch (err) {
-    logger.warn("[discordSend] Sending with a sticker failed; retrying without it:", err);
+    if (!isStickerError(err)) throw err;
+    logger.warn("[discordSend] Discord rejected the sticker; sending without it:", err);
     if (!payload.content && !payload.files?.length) return null;
     return send({ ...payload, stickers: undefined });
   }

@@ -32,8 +32,10 @@ import { fileURLToPath, pathToFileURL } from "url";
 // Determine environment and command path
 const BOT_TOKEN = getRequired("BOT_TOKEN");
 
-// Resolved before login so an unknown BOT_MODE stops the bot here, not on the first message
+// Resolved before login so an unknown BOT_MODE, or a fine-tune mode with no model named,
+// stops the bot here rather than failing every message after it reports ready
 logger.info(`🎭 Bot mode: ${getBotMode()}`);
+if (getBotMode() === "finetune") getRequired("FINE_TUNED_MODEL_NAME");
 const __filename = fileURLToPath(import.meta.url);
 const isRunningTS = __filename.endsWith(".ts");
 const buildCommandsPath = join(resolve(), "build", "commands");

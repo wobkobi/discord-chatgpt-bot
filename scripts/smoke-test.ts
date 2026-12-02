@@ -666,7 +666,7 @@ async function checkStickerSend(): Promise<void> {
   }): Promise<Message> => {
     seen.push(payload);
     return payload.stickers
-      ? Promise.reject(new Error("Invalid sticker"))
+      ? Promise.reject(Object.assign(new Error("Invalid sticker sent"), { code: 50081 }))
       : Promise.resolve({ id: String(seen.length) } as Message);
   };
   const sent = await sendChunked("hello", [], rejectsStickers, rejectsStickers, "gone");
@@ -681,6 +681,20 @@ async function checkStickerSend(): Promise<void> {
     "a rejected sticker-only reply sends nothing and does not throw",
     lone.length === 0,
   );
+
+  // A timeout may mean the message was posted, so it must not be sent a second time
+  let tries = 0;
+  const timesOut = (): Promise<Message> => {
+    tries++;
+    return Promise.reject(new Error("Request timed out"));
+  };
+  let threw = false;
+  try {
+    await sendChunked("hello", [], timesOut, timesOut, "s1");
+  } catch {
+    threw = true;
+  }
+  check("sticker", "a non-sticker send error is not retried", threw && tries === 1);
 }
 
 /** Verify {@link replaceEmojiShortcodes} against a minimal fake guild. */
@@ -883,6 +897,16 @@ async function checkReplyRecovery(): Promise<void> {
     !cutTwice.failed && cutTwice.text === "part one, longer…" && cutTwice.requests.length === 2,
   );
 
+  const retryFails = await replyAfterFailures([
+    { choice: { message: { content: "part one" }, finish_reason: "length" } },
+    { status: 503 },
+  ]);
+  check(
+    "openai",
+    "a failed bigger-budget retry sends the cut-off reply instead of an error",
+    !retryFails.failed && retryFails.text === "part one…" && retryFails.requests.length === 2,
+  );
+
   const image = await replyAfterFailures([{ status: 400, code: "invalid_image_url" }]);
   check(
     "openai",
@@ -938,8 +962,17 @@ async function checkDefaultModel(): Promise<void> {
     );
     check(
       "openai",
-      "a cut-off gpt-6 reply retries at low reasoning effort",
-      !cut.failed && retry?.reasoning_effort === "low",
+      "a cut-off gpt-6 reply retries with a bigger cap and reasoning still off",
+      !cut.failed &&
+        retry?.reasoning_effort === "none" &&
+        retry.max_completion_tokens === (first?.max_completion_tokens as number) * 2,
+    );
+    process.env.OPENAI_MODEL = "ft:gpt-6-luna:smoke::abc123";
+    const [ftBody] = (await replyAfterFailures([])).bodies;
+    check(
+      "openai",
+      "a gpt-6 fine-tune also gets reasoning off",
+      ftBody?.reasoning_effort === "none" && ftBody.temperature === undefined,
     );
   } finally {
     for (const [key, value] of Object.entries(saved)) {

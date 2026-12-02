@@ -315,11 +315,12 @@ export const DEFAULT_MODEL = "gpt-6-luna";
 const REASONING_MODEL_RE = /^(?:ft:)?(?:o\d|gpt-[56])/i;
 
 /**
- * Models that accept `reasoning_effort: "none"`. Their default is "medium", which makes a
- * chat reply slower and dearer for no gain, so normal replies turn reasoning off and only
- * the expanded retry after a cut-off reply asks for "low". o-series and gpt-5 have no "none".
+ * Models that accept `reasoning_effort: "none"`, fine-tunes included. Their default is
+ * "medium", which makes a chat reply slower and dearer for no gain, so every request turns
+ * reasoning off: a reply cut off at "none" was long, not over-thought, so the expanded retry
+ * keeps it off too. o-series and gpt-5 have no "none" and get "low" on the retry instead.
  */
-const NO_REASONING_MODEL_RE = /^gpt-6/i;
+const NO_REASONING_MODEL_RE = /^(?:ft:)?gpt-6/i;
 
 /**
  * Completion cap for ordinary chat models. The prompt asks for under 1800 characters, which
@@ -566,7 +567,7 @@ export async function generateReply(
   // max_completion_tokens replaces the deprecated max_tokens, which reasoning models reject.
   // An expanded request doubles the token cap, and for a reasoning model also asks for low
   // effort, so less of the budget goes on hidden thinking before any text is written.
-  // gpt-6 models get "none" on a normal request (see NO_REASONING_MODEL_RE).
+  // gpt-6 models always get "none" (see NO_REASONING_MODEL_RE).
   const requestCompletion = (
     model: string,
     requestMessages: RequestMessage[],
@@ -574,13 +575,9 @@ export async function generateReply(
   ): Promise<OpenAI.Chat.Completions.ChatCompletion> => {
     const reasoning = REASONING_MODEL_RE.test(model);
     const cap = reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS;
-    const effort: OpenAI.ReasoningEffort | undefined = !reasoning
-      ? undefined
-      : expanded
-        ? "low"
-        : NO_REASONING_MODEL_RE.test(model)
-          ? "none"
-          : undefined;
+    let effort: OpenAI.ReasoningEffort | undefined;
+    if (NO_REASONING_MODEL_RE.test(model)) effort = "none";
+    else if (reasoning && expanded) effort = "low";
     return openai.chat.completions.create({
       model,
       messages: requestMessages,
@@ -608,6 +605,8 @@ export async function generateReply(
     res: OpenAI.Chat.Completions.ChatCompletion;
     text: string;
   }> => {
+    // A cut-off reply kept while the bigger-budget retry runs, in case that retry fails
+    let truncated: { res: OpenAI.Chat.Completions.ChatCompletion; text: string } | undefined;
     for (;;) {
       let res: OpenAI.Chat.Completions.ChatCompletion;
       try {
@@ -655,6 +654,12 @@ export async function generateReply(
           requestMessages = shortenRequest(requestMessages, historyStart, turnsStart);
           continue;
         }
+        // The bigger-budget retry failed outright (rate limit, outage, or a parameter the
+        // model rejects); the cut-off text from before still beats an error notice
+        if (truncated) {
+          logger.warn("[replyService] Bigger-budget retry failed - sending the cut-off reply");
+          return truncated;
+        }
         throw err;
       }
       const choice = res.choices[0];
@@ -664,6 +669,7 @@ export async function generateReply(
       // stands (the caller closes it off) or, with none, the empty-reply notice is shown.
       if (choice?.finish_reason === "length" && !expanded) {
         expanded = true;
+        if (text) truncated = { res, text };
         logger.warn(
           `[replyService] Reply hit the token cap (${res.usage?.completion_tokens ?? "?"} tokens) - retrying with a larger budget`,
         );
