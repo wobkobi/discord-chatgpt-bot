@@ -25,4 +25,3 @@ logs/
 # Per-bot config is read from data/ in the container, so local copies stay out.
 src/config/*.json
 !src/config/persona.example.json
-src/config/markdownGuide.md

@@ -4,7 +4,7 @@
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import logger from "@/utils/logger";
-import { Message } from "discord.js";
+import { Message, StickerFormatType } from "discord.js";
 
 /** Abort attachment downloads that take longer than this. */
 const FETCH_TIMEOUT_MS = 10_000;
@@ -16,21 +16,42 @@ const MAX_PDF_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 
 /**
- * Captures Discord sticker images as image_url blocks.
+ * Image types OpenAI vision accepts. Anything else (SVG, HEIC, TIFF, BMP, AVIF) sent as an
+ * image_url fails the whole request with invalid_image_url, so it is described in text instead.
+ */
+const VISION_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+/**
+ * Sticker formats served as images. APNG stickers are valid PNGs (the model sees the first
+ * frame); Lottie stickers are JSON animations with a .json URL and cannot be sent as images.
+ */
+const IMAGE_STICKER_FORMATS = new Set([
+  StickerFormatType.PNG,
+  StickerFormatType.APNG,
+  StickerFormatType.GIF,
+]);
+
+/**
+ * Captures Discord sticker images as image_url blocks; Lottie stickers become a text note.
  * @param message - The incoming Discord.js Message.
  * @param blocks - Array to append Block objects.
  * @param seen - Set of image URL keys already processed.
  */
 export function extractStickers(message: Message, blocks: Block[], seen: Set<string>): void {
   for (const sticker of message.stickers.values()) {
-    blocks.push({ type: "image_url", image_url: { url: sticker.url } });
+    if (IMAGE_STICKER_FORMATS.has(sticker.format)) {
+      blocks.push({ type: "image_url", image_url: { url: sticker.url } });
+    } else {
+      blocks.push({ type: "text", text: `[sticker: ${sticker.name}]` });
+    }
     seen.add(stripQuery(sticker.url));
   }
 }
 
 /**
- * Processes message attachments, embedding or skipping based on type:
- * images become image_url blocks, PDFs become base64 file blocks, text becomes code blocks (truncated at 8000 chars).
+ * Processes message attachments, embedding or skipping based on type: PNG/JPEG/WebP/GIF
+ * images become image_url blocks and other image types a text note, PDFs become base64
+ * file blocks, text becomes code blocks (truncated at 8000 chars).
  * @param message - The incoming Discord.js Message.
  * @param blocks - Array to append Block objects.
  * @param seen - Set of URL keys already processed.
@@ -45,11 +66,16 @@ export async function extractAttachments(
     const key = stripQuery(url);
     const ct = att.contentType ?? "application/octet-stream";
     const name = att.name ?? "file";
+    // Discord can append parameters ("text/plain; charset=utf-8"); compare the bare type
+    const mime = ct.split(";")[0]?.trim().toLowerCase() ?? "";
 
-    if (ct.startsWith("image/")) {
+    if (VISION_IMAGE_TYPES.has(mime)) {
       blocks.push({ type: "image_url", image_url: { url } });
       seen.add(key);
-    } else if (ct === "application/pdf") {
+    } else if (mime.startsWith("image/")) {
+      blocks.push({ type: "text", text: `[attachment: ${name} (type not supported)]` });
+      seen.add(key);
+    } else if (mime === "application/pdf") {
       // Discord reports attachment size up front; skip before downloading, not after
       if (att.size > MAX_PDF_BYTES) {
         logger.warn(`[extractDiscord] Skipping oversized PDF ${name} (${att.size} bytes)`);
@@ -62,13 +88,13 @@ export async function extractAttachments(
         const b64 = Buffer.from(await res.arrayBuffer()).toString("base64");
         blocks.push({
           type: "file",
-          file: { filename: name, file_data: `data:${ct};base64,${b64}` },
+          file: { filename: name, file_data: `data:${mime};base64,${b64}` },
         });
         seen.add(key);
       } catch (err) {
         logger.warn(`[extractDiscord] Failed to embed PDF ${url}:`, err);
       }
-    } else if (ct.startsWith("text/")) {
+    } else if (mime.startsWith("text/")) {
       if (att.size > MAX_TEXT_BYTES) {
         logger.warn(
           `[extractDiscord] Skipping oversized text attachment ${name} (${att.size} bytes)`,

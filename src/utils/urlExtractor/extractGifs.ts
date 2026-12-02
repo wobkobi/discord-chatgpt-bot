@@ -5,11 +5,18 @@ import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import logger from "@/utils/logger";
 import { IMAGE_EXT_RE } from "@/utils/urlExtractor/patterns";
+import { readBodyCapped, safeFetch } from "@/utils/urlExtractor/safeFetch";
 import { GiphyFetch } from "@giphy/js-fetch-api";
 import { Message } from "discord.js";
 
 /** Abort a Tenor page fetch that hangs rather than stalling the whole reply. */
 const TENOR_FETCH_TIMEOUT_MS = 5_000;
+
+/**
+ * Bytes of a Tenor page read before giving up. og:image sits in the head, well inside
+ * this, so the rest of a large page is never downloaded.
+ */
+const TENOR_PAGE_MAX_BYTES = 1024 * 1024;
 
 /** Direct GIF asset on Tenor's CDN; the host is numbered (media1, media2, ...). */
 const TENOR_MEDIA_RE = /^https:\/\/media\d*\.tenor\.com\/\S+$/i;
@@ -25,15 +32,19 @@ const OG_IMAGE_RE = /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+
  * @returns The direct media.tenor.com GIF URL, or null when the page is gone or unparseable.
  */
 async function resolveTenorPage(link: string): Promise<string | null> {
-  const res = await fetch(link, {
-    signal: AbortSignal.timeout(TENOR_FETCH_TIMEOUT_MS),
+  // The caller's regex pins the host to tenor.com, but redirects are not pinned, so the
+  // guarded fetch still applies
+  const res = await safeFetch(link, {
+    timeoutMs: TENOR_FETCH_TIMEOUT_MS,
     headers: { "user-agent": "Mozilla/5.0", accept: "text/html" },
   });
   if (!res.ok) {
+    await res.body?.cancel();
     logger.warn(`[extractGifs] Tenor page ${link} returned HTTP ${res.status}`);
     return null;
   }
-  const url = OG_IMAGE_RE.exec(await res.text())?.[1];
+  const html = (await readBodyCapped(res, TENOR_PAGE_MAX_BYTES, true)).toString("utf8");
+  const url = OG_IMAGE_RE.exec(html)?.[1];
   if (!url || !TENOR_MEDIA_RE.test(url)) {
     logger.warn(`[extractGifs] No usable og:image on ${link}`);
     return null;
@@ -165,6 +176,33 @@ export async function extractKlipyGifs(
 }
 
 /**
+ * Give up on a Giphy lookup that hangs rather than stalling the whole reply. Extraction runs
+ * under the per-thread lock, so a hung lookup would also hold up every later reply there.
+ */
+const GIPHY_FETCH_TIMEOUT_MS = 5_000;
+
+/** Matches giphy.com/gifs/ page links, with or without a subdomain (www., media.). */
+const GIPHY_PAGE_RE = /https?:\/\/(?:[\w-]+\.)?giphy\.com\/gifs\/\S+/gi;
+
+/**
+ * Pull the GIF ID out of a Giphy page link. The ID is the last dash-separated part of the
+ * slug (giphy.com/gifs/happy-dance-abc123, or just giphy.com/gifs/abc123). The slug is cut
+ * at the first `/`, `?` or `#` so trailing slashes and query strings are dropped, and the
+ * ID keeps only its leading alphanumeric run so punctuation after a link in prose is shed.
+ * @param link - A link matched by {@link GIPHY_PAGE_RE}.
+ * @returns The GIF ID, or null when none can be read.
+ */
+export function giphyIdFromLink(link: string): string | null {
+  const slug = /giphy\.com\/gifs\/([^/?#\s]+)/i.exec(link)?.[1];
+  return (
+    slug
+      ?.split("-")
+      .pop()
+      ?.match(/^[A-Za-z0-9]+/)?.[0] ?? null
+  );
+}
+
+/**
  * Fetches and embeds Giphy GIFs by parsing IDs from Discord message URLs.
  * @param message - The Discord.js Message containing Giphy links.
  * @param blocks - Array to append image_url Blocks.
@@ -183,13 +221,22 @@ export async function extractGiphyGifs(
 ): Promise<void> {
   if (!apiKey || !allow) return;
   const gf = new GiphyFetch(apiKey);
-  const links = message.content.match(/https?:\/\/\S+\.giphy\.com\/gifs\/\S+/gi) || [];
+  const links = message.content.match(GIPHY_PAGE_RE) || [];
   for (const link of links) {
     skip.add(stripQuery(link));
-    const id = link.split("-").pop();
+    const id = giphyIdFromLink(link);
     if (!id) continue;
+    let timer: NodeJS.Timeout | undefined;
     try {
-      const { data } = await gf.gif(id);
+      // The SDK takes no abort signal, so a hung request is abandoned (it settles in the
+      // background) rather than cancelled
+      const timedOut = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`timed out after ${GIPHY_FETCH_TIMEOUT_MS}ms`)),
+          GIPHY_FETCH_TIMEOUT_MS,
+        );
+      });
+      const { data } = await Promise.race([gf.gif(id), timedOut]);
       const url = data.images.original.url;
       if (IMAGE_EXT_RE.test(url)) {
         blocks.push({ type: "image_url", image_url: { url } });
@@ -197,6 +244,8 @@ export async function extractGiphyGifs(
       }
     } catch (err) {
       logger.error(`[extractGifs] Giphy error for link ${link}`, err);
+    } finally {
+      clearTimeout(timer);
     }
   }
 }

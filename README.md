@@ -84,10 +84,13 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
 ## 🛠️ Configuration
 
 - **Persona vs Fine-tune**: Toggle with `USE_PERSONA` and `USE_FINE_TUNED_MODEL` in `.env`.
-- **Memory**: Threads auto-summarise every 10 messages into long-term store.
+- **Memory**: Each exchange is saved per user (encrypted, capped at 4,000 characters) and shown to
+  the model as dated notes, kept separate per server, DM and `/ask`. Threads reset after 10
+  messages.
 - **Logging**: Daily-rotating logs in `logs/`, level set by `LOG_LEVEL`.
 - **Persona file**: Loaded from `PERSONA_FILE` if set, then `data/persona.json`, then
-  `src/config/persona.json`. `markdownGuide.md` is looked up in `data/` first too.
+  `src/config/persona.json`. The Discord formatting guide is built in; set
+  `USE_MARKDOWN_GUIDE=false` to leave it out of the prompt.
 
 ---
 

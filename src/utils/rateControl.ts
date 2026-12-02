@@ -1,7 +1,5 @@
 // src/utils/rateControl.ts
-/**
- * @description Utilities for managing per-guild message cooldowns and interjection probabilities.
- */
+// Per-guild message cooldowns and interjection probabilities.
 
 import { defaultCooldownConfig, defaultInterjectionRate, guildConfigs } from "@/config/index";
 import { GuildConfig } from "@/types/guild";
@@ -26,6 +24,21 @@ export function getCooldownConfig(guildId: string | null): GuildConfig["cooldown
 export function getCooldownContext(guildId: string | null, userId: string): string {
   const { perUserCooldown } = getCooldownConfig(guildId);
   return !guildId || perUserCooldown ? userId : guildId;
+}
+
+/** Largest delay setTimeout accepts (2^31 - 1 ms). */
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Clamp a delay into the range setTimeout honours. Node treats a delay above
+ * {@link MAX_TIMEOUT_MS} (or a negative or NaN one) as 1ms, so an oversized cooldown would
+ * expire at once instead of lasting longer.
+ * @param ms - Requested delay in milliseconds.
+ * @returns A delay between 0 and {@link MAX_TIMEOUT_MS}.
+ */
+export function clampTimeoutMs(ms: number): number {
+  if (Number.isNaN(ms)) return 0;
+  return Math.min(Math.max(ms, 0), MAX_TIMEOUT_MS);
 }
 
 const activeCooldowns = new Set<string>();
@@ -53,10 +66,13 @@ export function manageCooldown(guildId: string | null, userId: string): void {
 
   activeCooldowns.add(key);
   logger.debug(`[rateControl] Started cooldown for ${key} (${cooldownTime}s)`);
-  setTimeout(() => {
-    activeCooldowns.delete(key);
-    logger.debug(`[rateControl] Cleared cooldown for ${key}`);
-  }, cooldownTime * 1000);
+  setTimeout(
+    () => {
+      activeCooldowns.delete(key);
+      logger.debug(`[rateControl] Cleared cooldown for ${key}`);
+    },
+    clampTimeoutMs(cooldownTime * 1000),
+  );
 }
 
 /**

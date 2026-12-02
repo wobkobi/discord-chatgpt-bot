@@ -1,9 +1,10 @@
 // src/utils/discordHelpers.ts
 // Utilities for normalising Discord messages: fixing mentions, formatting markdown and maths,
-// substituting emoji shortcodes, constructing chat message objects, summarising conversations,
-// and stripping URL queries.
+// substituting emoji shortcodes, reading display and mention names, constructing chat message
+// objects, and stripping URL queries.
 
-import { ChatMessage, ConversationContext } from "@/types/chat";
+import type { MentionNames } from "@/services/promptFormat";
+import { ChatMessage } from "@/types/chat";
 import logger from "@/utils/logger";
 import { Guild, Message } from "discord.js";
 
@@ -17,15 +18,13 @@ function fixMathFormatting(text: string): string {
 }
 
 /**
- * Normalise Discord mention syntax and remove stray '@' characters.
+ * Normalise Discord mention syntax to `<@id>` so later sanitising can strip it in one form.
+ * Other `@` characters are left alone: they belong to URLs, emails and code.
  * @param text - The raw message text containing Discord mentions.
- * @returns The text with unified mention format `<@id>` and no stray '@'.
+ * @returns The text with unified mention format `<@id>`.
  */
 function fixMentions(text: string): string {
-  return text
-    .replace(/<@!?(\d+)>/g, "<@$1>")
-    .replace(/<(\d+)>/g, "<@$1>")
-    .replace(/@/g, "");
+  return text.replace(/<@!?(\d+)>/g, "<@$1>").replace(/<(\d+)>/g, "<@$1>");
 }
 
 /**
@@ -54,9 +53,13 @@ export function applyDiscordMarkdownFormatting(text: string): string {
  * supplies the `a:` prefix animated emotes require - an animated emote sent as a static
  * `<:name:id>` tag does not render.
  *
- * References that resolve to nothing are dropped along with their leading whitespace, since a
- * literal `:name:` or a dead tag is noise to the reader. All-digit shortcodes are left untouched
- * so clock times such as `10:30:45` survive.
+ * References that resolve to nothing are dropped along with the spaces or tabs before them,
+ * since a literal `:name:` or a dead tag is noise to the reader; newlines are kept so dropping
+ * a reference never joins two lines. All-digit shortcodes are left untouched so clock times
+ * such as `10:30:45` survive.
+ *
+ * Code is never rewritten: fenced blocks and inline code spans are passed through as-is, since
+ * `std::string::npos` or a slice like `x[1:step:2]` would otherwise lose their `:name:` part.
  * @param text - The message text containing shortcodes or emote tags.
  * @param guild - The Discord guild from which to resolve custom emoji.
  * @returns The text with each reference replaced by a live tag, and unresolvable ones removed.
@@ -70,9 +73,9 @@ export function replaceEmojiShortcodes(text: string, guild: Guild): string {
     return emoji ? emoji.toString() : null;
   };
 
-  return text
-    .replace(
-      /(\s*)(?:<a?:([A-Za-z0-9_]+):\d+>|:([A-Za-z0-9_]{2,}):)/g,
+  const replaceInProse = (prose: string): string =>
+    prose.replace(
+      /([ \t]*)(?:<a?:([A-Za-z0-9_]+):\d+>|:([A-Za-z0-9_]{2,}):)/g,
       (match: string, space: string, tagName?: string, shortcode?: string) => {
         const name = tagName ?? shortcode;
         if (!name) return match;
@@ -81,26 +84,105 @@ export function replaceEmojiShortcodes(text: string, guild: Guild): string {
         const tag = resolve(name);
         return tag ? `${space}${tag}` : "";
       },
-    )
-    .trim();
+    );
+
+  return mapOutsideCode(text, replaceInProse).trim();
+}
+
+/**
+ * Matches Discord code: a fenced block (an unclosed fence runs to the end of the text, as
+ * Discord renders it), a double-backtick span (which may contain single backticks), or a
+ * single-backtick span on one line.
+ */
+const CODE_SPAN_RE = /```[\s\S]*?(?:```|$)|``[^`]+?``|`[^`\n]+`/g;
+
+/**
+ * Apply a transform to the parts of a message that are not code, leaving fenced blocks and
+ * inline code spans byte-for-byte intact.
+ * @param text - Message text.
+ * @param transform - Rewrites one stretch of non-code text.
+ * @returns The text with every non-code stretch transformed.
+ */
+function mapOutsideCode(text: string, transform: (prose: string) => string): string {
+  let out = "";
+  let last = 0;
+  for (const match of text.matchAll(CODE_SPAN_RE)) {
+    out += transform(text.slice(last, match.index)) + match[0];
+    last = match.index + match[0].length;
+  }
+  return out + transform(text.slice(last));
+}
+
+/**
+ * Reduce a username to the characters OpenAI accepts in a message `name` field.
+ * @param username - Discord username.
+ * @returns The name with anything outside letters, digits, _ and - replaced, at most 64 chars.
+ */
+export function apiSafeName(username: string): string {
+  return username.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+}
+
+/**
+ * The name people see for a message's author: server nickname, then global display name,
+ * then username.
+ * @param message - The Discord message.
+ * @returns The author's display name.
+ */
+export function displayNameOf(message: Message): string {
+  return message.member?.displayName ?? message.author.globalName ?? message.author.username;
+}
+
+/**
+ * Collect display names for every user, role and channel a message mentions, so the tags
+ * can be shown to the model as readable names. Member nicknames override global names.
+ * @param message - The Discord message.
+ * @returns Name maps keyed by ID.
+ */
+export function mentionNamesOf(message: Message): MentionNames {
+  const users = new Map<string, string>();
+  for (const user of message.mentions.users.values()) {
+    users.set(user.id, user.globalName ?? user.username);
+  }
+  for (const member of message.mentions.members?.values() ?? []) {
+    users.set(member.id, member.displayName);
+  }
+  const roles = new Map<string, string>();
+  for (const role of message.mentions.roles.values()) roles.set(role.id, role.name);
+  const channels = new Map<string, string>();
+  for (const channel of message.mentions.channels.values()) {
+    const name = "name" in channel ? channel.name : null;
+    if (name) channels.set(channel.id, name);
+  }
+  return { users, roles, channels };
+}
+
+/**
+ * List a guild's custom emote names, sorted so the roster text is identical between calls
+ * and the per-guild system message stays prompt-cacheable. Read straight off the cache so a
+ * rename or a new upload shows up on the next reply.
+ * @param guild - The Discord guild.
+ * @returns Emote names in code-point order.
+ */
+export function guildEmoteNames(guild: Guild): string[] {
+  return guild.emojis.cache
+    .map((e) => e.name)
+    .filter((n): n is string => n !== null)
+    .sort();
 }
 
 /**
  * Construct a standardised ChatMessage object from a Discord Message.
  * @param message - The original Discord message.
  * @param role - Sender role in the conversation ('user' or 'assistant').
- * @param botName - Optional bot display name when role is 'assistant'.
- * @returns A ChatMessage containing id, role, name, content, optional replyToId, and any image attachments.
+ * @param botName - Bot display name, used as the name when role is 'assistant'.
+ * @returns A ChatMessage containing id, role, name, display name, content, optional replyToId, and any image attachments.
  */
 export function createChatMessage(
   message: Message,
   role: "user" | "assistant",
   botName?: string,
 ): ChatMessage {
-  const name =
-    role === "user"
-      ? message.author.username.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64)
-      : (botName ?? "Bot");
+  const name = role === "user" ? apiSafeName(message.author.username) : (botName ?? "Bot");
   const attachmentUrls = message.attachments.size
     ? Array.from(message.attachments.values())
         .filter((a) => a.contentType?.startsWith("image/"))
@@ -110,23 +192,12 @@ export function createChatMessage(
     id: message.id,
     role,
     name,
+    displayName: role === "user" ? displayNameOf(message) : (botName ?? "Bot"),
     userId: role === "user" ? message.author.id : undefined,
     content: message.content,
     replyToId: message.reference?.messageId,
     attachmentUrls,
   };
-}
-
-/**
- * Summarise the last few messages in a conversation context for memory storage.
- * @param context - The ConversationContext containing message history.
- * @returns A concatenated string of the last three message contents.
- */
-export function summariseConversation(context: ConversationContext): string {
-  return Array.from(context.messages.values())
-    .slice(-3)
-    .map((m) => m.content)
-    .join("\n");
 }
 
 /**

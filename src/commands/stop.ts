@@ -1,9 +1,9 @@
 // src/commands/stop.ts
 // Slash command to safely shut down the bot; restricted to the owner only.
 
-import { flushConversations } from "@/controllers/messageController";
 import { getRequired } from "@/utils/env";
 import logger from "@/utils/logger";
+import { shutdown, SHUTDOWN_TIMEOUT_MS } from "@/utils/shutdown";
 import { ChatInputCommandInteraction, MessageFlags, SlashCommandBuilder } from "discord.js";
 
 let OWNER_ID = "";
@@ -23,10 +23,11 @@ export const data = new SlashCommandBuilder()
   .setDefaultMemberPermissions(0);
 
 /**
- * Executes the /stop command. Validates ownership, acknowledges shutdown, then flushes
- * pending conversation saves, destroys the Discord client and exits after a short delay.
+ * Executes the /stop command. Validates ownership, acknowledges, then runs the same
+ * {@link shutdown} path as SIGTERM: in-flight replies finish, conversations are flushed,
+ * the client is destroyed and the process exits.
  * @param interaction - The ChatInputCommandInteraction context for this command.
- * @returns A promise that resolves once the shutdown sequence is initiated.
+ * @returns A promise that resolves only when the caller is refused or a shutdown is already under way; otherwise the process exits first.
  */
 export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
   if (!OWNER_ID) {
@@ -46,21 +47,14 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
   }
 
   logger.info(`[stop] Authorised shutdown by ownerId=${OWNER_ID}`);
-  await interaction.reply({ content: "🛑 Shutting down. Goodbye!", flags: MessageFlags.Ephemeral });
-
-  setTimeout(async () => {
-    try {
-      await flushConversations();
-    } catch (err) {
-      logger.error("[stop] Failed to flush conversations:", err);
-    }
-    try {
-      await interaction.client.destroy();
-      logger.info("[stop] Discord client destroyed, exiting process.");
-    } catch (err) {
-      logger.error("[stop] Error during client.destroy():", err);
-    } finally {
-      process.exit(0);
-    }
-  }, 1000);
+  // The owner asked to stop, so a failed acknowledgement must not cancel the shutdown
+  try {
+    await interaction.reply({
+      content: "🛑 Shutting down. Goodbye!",
+      flags: MessageFlags.Ephemeral,
+    });
+  } catch (err) {
+    logger.warn("[stop] Could not acknowledge /stop; shutting down anyway:", err);
+  }
+  await shutdown(interaction.client, 0, SHUTDOWN_TIMEOUT_MS);
 }

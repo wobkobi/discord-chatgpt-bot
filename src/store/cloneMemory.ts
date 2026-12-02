@@ -3,7 +3,7 @@
 // them to disk.
 
 import { GeneralMemoryEntry } from "@/types/memory";
-import { loadCloneMemory, saveCloneMemory } from "@/utils/fileUtils";
+import { loadCloneMemory, saveCloneMemory, withKeyLock } from "@/utils/fileUtils";
 import logger from "@/utils/logger";
 import { trimMemory } from "@/utils/trimMemory";
 
@@ -20,21 +20,22 @@ export function initialiseCloneMemory(): void {
 
 /**
  * Appends a new memory entry for the clone persona, trims to the size cap, updates the cache, and persists to disk.
+ * The whole load-append-save runs under a per-user lock: without it, two calls for an
+ * uncached user both load the same file and the second save drops the first entry.
  * @param userId - Discord user ID for which to update the clone memory.
  * @param entry - The memory entry to append, containing timestamp and content.
  * @returns Promise that resolves when the memory has been successfully updated.
  */
 export async function updateCloneMemory(userId: string, entry: GeneralMemoryEntry): Promise<void> {
   try {
-    const existing = cloneMemory.get(userId) ?? (await loadCloneMemory(userId));
-    const trimmed = trimMemory(existing.concat(entry));
-    cloneMemory.set(userId, trimmed);
-    await saveCloneMemory(userId, trimmed);
+    await withKeyLock(`clone:${userId}`, async () => {
+      const existing = cloneMemory.get(userId) ?? (await loadCloneMemory(userId));
+      const trimmed = trimMemory(existing.concat(entry));
+      cloneMemory.set(userId, trimmed);
+      await saveCloneMemory(userId, trimmed);
+    });
     logger.info(`📥 Clone memory persisted for user ${userId}`);
   } catch (err) {
-    logger.error(
-      `[cloneMemory] Failed to update memory for userId=${userId}:`,
-      err instanceof Error ? err.stack : err,
-    );
+    logger.error(`[cloneMemory] Failed to update memory for userId=${userId}:`, err);
   }
 }

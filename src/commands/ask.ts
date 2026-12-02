@@ -1,11 +1,19 @@
 // src/commands/ask.ts
 // Slash command to privately ask the AI assistant a question.
 
+import { trackReply } from "@/controllers/messageController";
 import { getOpenAIClient } from "@/services/openaiClient";
+import {
+  MEMORY_REPLY_MAX_CHARS,
+  MEMORY_USER_MAX_CHARS,
+  replaceGifUrls,
+  truncateForMemory,
+} from "@/services/promptFormat";
 import { generateReply } from "@/services/replyService";
 import { updateUserMemory } from "@/store/userMemory";
 import type { ChatMessage } from "@/types/index";
-import { replaceEmojiShortcodes } from "@/utils/discordHelpers";
+import { apiSafeName, guildEmoteNames, replaceEmojiShortcodes } from "@/utils/discordHelpers";
+import { sendChunked } from "@/utils/discordSend";
 import logger from "@/utils/logger";
 import {
   getCooldownConfig,
@@ -17,6 +25,7 @@ import { extractInputs } from "@/utils/urlExtractor/index";
 import {
   ChatInputCommandInteraction,
   Collection,
+  GuildMember,
   Message,
   MessageFlags,
   SlashCommandBuilder,
@@ -33,11 +42,21 @@ export const data = new SlashCommandBuilder()
   );
 
 /**
- * Execute the /ask command: extracts inputs, generates an AI reply, and sends it ephemerally.
+ * Execute the /ask command. The work is registered as an in-flight reply, so a shutdown
+ * waits for the answer (and its memory write) before flushing and exiting.
  * @param interaction - The ChatInputCommandInteraction context.
  * @returns Resolves once the assistant's reply is sent or an error is handled.
  */
-export async function execute(interaction: ChatInputCommandInteraction): Promise<void> {
+export function execute(interaction: ChatInputCommandInteraction): Promise<void> {
+  return trackReply(answer(interaction));
+}
+
+/**
+ * Extract inputs, generate an AI reply, and send it ephemerally.
+ * @param interaction - The ChatInputCommandInteraction context.
+ * @returns Resolves once the assistant's reply is sent or an error is handled.
+ */
+async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
   const userId = interaction.user.id;
   const question = interaction.options.getString("question", true).trim();
 
@@ -62,39 +81,81 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     stickers: new Collection<string, unknown>(),
   } as unknown as Message;
 
-  const convoHistory = new Map<string, ChatMessage>();
-  const messageId = Date.now().toString();
+  // Server nickname when the member is cached, then the raw API nickname, then global name
+  const member = interaction.member;
+  const speaker =
+    (member instanceof GuildMember ? member.displayName : member?.nick) ??
+    interaction.user.globalName ??
+    interaction.user.username;
+
+  // The interaction ID is a real snowflake, so memory rendering can read its time like any
+  // message ID; the question rides in the history so it gets the same speaker label
+  const messageId = interaction.id;
+  const convoHistory = new Map<string, ChatMessage>([
+    [
+      messageId,
+      {
+        id: messageId,
+        role: "user",
+        name: apiSafeName(interaction.user.username),
+        displayName: speaker,
+        userId,
+        content: question,
+      },
+    ],
+  ]);
 
   try {
     const { blocks, genericUrls } = await extractInputs(fakeMessage);
-    blocks.unshift({ type: "text", text: question });
 
-    const emoteNames = interaction.guild
-      ? interaction.guild.emojis.cache.map((e) => e.name).filter((n): n is string => n !== null)
-      : [];
-
-    const { text, mathBuffers } = await generateReply(
+    const { text, mathBuffers, failed } = await generateReply(
       convoHistory,
       messageId,
       getOpenAIClient(),
       userId,
-      undefined,
-      blocks,
-      genericUrls,
-      emoteNames,
+      {
+        botName: interaction.client.user.displayName,
+        scope: "ask",
+        blocks,
+        genericUrls,
+        emoteNames: interaction.guild ? guildEmoteNames(interaction.guild) : [],
+      },
     );
     const files = mathBuffers.map((buf, idx) => ({ attachment: buf, name: `maths-${idx}.png` }));
     const resolved = interaction.guild ? replaceEmojiShortcodes(text, interaction.guild) : text;
     const output = resolved || text;
-    await interaction.editReply({ content: output, files });
-    // Both halves of the exchange - the question is the part worth remembering
-    const now = Date.now();
+    // editReply fills the deferred reply; anything past Discord's limits follows as more
+    // ephemeral messages
+    const sent = await sendChunked(
+      output,
+      files,
+      (payload) => interaction.editReply(payload),
+      (payload) => interaction.followUp({ ...payload, flags: MessageFlags.Ephemeral }),
+    );
+    if (sent.length === 0) {
+      await interaction.editReply({ content: "⚠️ The reply came back empty." });
+      return;
+    }
+    // An error message is shown but never remembered as something the bot said
+    if (failed) return;
+    // Both halves of the exchange - the question is the part worth remembering. The "ask"
+    // scope keeps private questions out of guild and DM replies.
     await updateUserMemory(userId, {
-      timestamp: now,
-      content: `${interaction.user.username} said: ${question}`,
+      timestamp: interaction.createdTimestamp,
+      role: "user",
+      name: speaker,
+      messageId,
+      scope: "ask",
+      content: truncateForMemory(question, MEMORY_USER_MAX_CHARS),
     });
     // Matches messageController: memory records the sent text so dropped emotes are not replayed
-    await updateUserMemory(userId, { timestamp: now, content: `Replied: ${output}` });
+    await updateUserMemory(userId, {
+      timestamp: Date.now(),
+      role: "assistant",
+      messageId: sent[0]?.id,
+      scope: "ask",
+      content: truncateForMemory(replaceGifUrls(output), MEMORY_REPLY_MAX_CHARS),
+    });
   } catch (err) {
     logger.error("[ask] Unexpected error in /ask command:", err);
     await interaction.editReply({ content: "⚠️ Something went wrong." });

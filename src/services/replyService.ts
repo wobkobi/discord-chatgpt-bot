@@ -3,20 +3,27 @@
 // for chat completion, renders LaTeX maths to PNG buffers, and returns the cleaned reply
 // text alongside any generated maths images.
 
+import { getDynamicSystemPrompt, getSystemPrompt } from "@/services/characterService";
 import {
-  cloneUserId,
-  getCharacterDescription,
-  getSystemMetadata,
-  markdownGuide,
-} from "@/services/characterService";
-import { cloneMemory } from "@/store/cloneMemory";
+  closeTruncatedReply,
+  renderMemory,
+  replaceGifUrls,
+  sanitiseInput,
+  stripTag,
+} from "@/services/promptFormat";
 import { userMemory } from "@/store/userMemory";
 import { Block, ChatCompletionBlockMessage } from "@/types/block";
 import { ChatMessage } from "@/types/chat";
 import { applyDiscordMarkdownFormatting } from "@/utils/discordHelpers";
 import { getOptional, getRequired } from "@/utils/env";
 import { loadUserMemory } from "@/utils/fileUtils";
-import { hasUnresolvedGif, resolveGifLinks, resolveGifPlaceholders } from "@/utils/gifResolver";
+import {
+  GIF_LOOKUP_BUDGET_MS,
+  hasUnresolvedGif,
+  resolveGifLinks,
+  resolveGifPlaceholders,
+  stripGifReferences,
+} from "@/utils/gifResolver";
 import { renderMathToPng } from "@/utils/latexRenderer";
 import logger from "@/utils/logger";
 import OpenAI from "openai";
@@ -36,19 +43,6 @@ const MAX_GIF_ATTEMPTS = 3;
  * roster ships on every request, so the tail is dropped rather than paid for each time.
  */
 const MAX_EMOTE_ROSTER = 200;
-
-/**
- * Strip bot/user mentions and custom emotes from text, keeping only names.
- * @param text - Raw user or system text to sanitise.
- * @returns Cleaned text with mentions removed.
- */
-function sanitiseInput(text: string): string {
-  return text
-    .replace(/<@!?\d+>/g, "")
-    .replace(/<@&\d+>/g, "")
-    .replace(/<a?:(\w+):\d+>/g, "$1")
-    .trim();
-}
 
 /** Error codes OpenAI uses when the account cannot pay for the request. */
 const BILLING_ERROR_CODES = new Set([
@@ -156,6 +150,14 @@ export const KNOWN_FAILURES: ReadonlyArray<{
     text: "⚠️ This thread got too long for me to process - start a fresh one and I'll be fine.",
   },
   {
+    // 413 is the HTTP body limit, usually hit by several large inlined images. OpenAI also
+    // words a request over the tokens-per-minute limit as "Request too large" on a 429;
+    // retrying that cannot succeed either, so it is claimed here before rate limiting.
+    reason: "request too large",
+    test: (f) => f.status === 413 || /request (?:entity )?too large/i.test(f.message),
+    text: "⚠️ That was too much for me to take in at once - try fewer or smaller attachments, or start a fresh thread.",
+  },
+  {
     reason: "content policy",
     test: (f) =>
       f.code === "content_policy_violation" ||
@@ -207,120 +209,254 @@ export const FORMULA_RE =
   /```(?:latex|tex)\s+([\s\S]+?)\s*```|\\\[(.+?)\\\]|\\\((.+?)\\\)|\$\$([\s\S]+?)\$\$/gs;
 
 /**
+ * Matches a fenced code block. An unclosed fence runs to the end of the text, which is how
+ * Discord renders a reply cut off by the token limit.
+ */
+const FENCE_RE = /```[\s\S]*?(?:```|$)/g;
+
+/** A fence explicitly tagged as maths, which {@link FORMULA_RE} renders like any formula. */
+const MATH_FENCE_RE = /^```(?:latex|tex)\s/i;
+
+/**
+ * Pull LaTeX out of a reply for rendering and tidy the remaining prose, leaving code alone.
+ *
+ * Fenced code is copied through untouched: a shell answer can use `$$` (the PID) twice, and
+ * {@link FORMULA_RE} would otherwise read the code between them as maths and delete it.
+ * Blank lines are collapsed only in prose, since inside code they can be meaningful. A
+ * fence tagged latex or tex stays in the prose so it is still treated as a formula.
+ * @param reply - Raw completion text.
+ * @returns The formulas found (in order) and the reply with them removed.
+ */
+function extractFormulas(reply: string): { text: string; formulas: string[] } {
+  const formulas: string[] = [];
+  const processProse = (prose: string): string => {
+    for (const match of prose.matchAll(FORMULA_RE)) {
+      formulas.push((match[1] || match[2] || match[3] || match[4] || "").trim());
+    }
+    return prose.replace(FORMULA_RE, "").replace(/(\r?\n){2,}/g, "\n");
+  };
+
+  let text = "";
+  let proseStart = 0;
+  for (const fence of reply.matchAll(FENCE_RE)) {
+    if (MATH_FENCE_RE.test(fence[0])) continue;
+    text += processProse(reply.slice(proseStart, fence.index)) + fence[0];
+    proseStart = fence.index + fence[0].length;
+  }
+  text += processProse(reply.slice(proseStart));
+  return { text: text.trim(), formulas };
+}
+
+/**
+ * Reasoning models (o-series, gpt-5) reject the sampling parameters and spend part of the
+ * completion budget on hidden reasoning. A fine-tuned model id starts with `ft:` followed by
+ * its base model, so the prefix is skipped.
+ */
+const REASONING_MODEL_RE = /^(?:ft:)?(?:o\d|gpt-5)/i;
+
+/**
+ * Completion cap for ordinary chat models. The prompt asks for under 1800 characters, which
+ * is roughly 450-600 tokens; the headroom lets a long code answer finish its block.
+ */
+const MAX_COMPLETION_TOKENS = 800;
+
+/**
+ * Completion cap for reasoning models. Their hidden reasoning counts against the cap, and
+ * at a chat-sized cap it can use the whole budget and return empty content.
+ */
+const REASONING_MAX_COMPLETION_TOKENS = 4096;
+
+/** Per-call inputs for {@link generateReply} beyond the thread itself. */
+export interface ReplyOptions {
+  /** The bot's own display name, used in the static system message. */
+  botName: string;
+  /** Memory scope of this reply: the guild ID, "dm", or "ask" for the slash command. */
+  scope: string;
+  /** Recent channel lines, oldest first, already formatted; used on fresh threads only. */
+  channelHistory?: string;
+  /** Pre-extracted multimodal blocks (text, images, files) for the current message. */
+  blocks?: Block[];
+  /** Remaining URLs to include as text blocks. */
+  genericUrls?: string[];
+  /** Names of the custom emotes on the originating guild, sorted. */
+  emoteNames?: string[];
+  /** True when the bot chimes in unprompted rather than answering a mention or reply. */
+  interject?: boolean;
+}
+
+/**
+ * Speaker label for a thread turn. Threads saved before display names were stored fall back
+ * to the API-safe username.
+ * @param turn - Thread message.
+ * @returns The name shown before the turn's text.
+ */
+function speakerOf(turn: ChatMessage): string {
+  return turn.displayName ?? turn.name;
+}
+
+/** Result of {@link generateReply}. */
+export interface GeneratedReply {
+  /** Text to send: the reply, or a user-facing error message when `failed` is set. */
+  text: string;
+  /** Rendered maths images to attach. */
+  mathBuffers: Buffer[];
+  /**
+   * True when the completion failed and `text` is an error message. Callers still send it
+   * but must not record it as the assistant's turn in the thread or in memory.
+   */
+  failed: boolean;
+}
+
+/** The prior turns of a reply chain, as {@link buildReplyChain} returns them. */
+export interface ReplyChain {
+  /** Turns before the current message, oldest first, ready for the prompt. */
+  turns: Array<{ role: "user" | "assistant"; content: string }>;
+  /** IDs of every message in the chain, the current one included. */
+  ids: string[];
+}
+
+/**
+ * Walk the reply chain back from the current message, so user/assistant alternation matches
+ * Discord's. The bot's own turns hold the sent text, with live emote tags and verified GIF
+ * URLs; both are reduced to what the model is asked to write, so it never copies a CDN link.
+ * A thread can branch (two replies to one message), so this is a subset of the thread.
+ * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
+ * @param currentId - Discord message ID of the latest user message.
+ * @returns The prior turns and the IDs of every message on the chain.
+ */
+export function buildReplyChain(
+  convoHistory: Map<string, ChatMessage>,
+  currentId: string,
+): ReplyChain {
+  const turns: ReplyChain["turns"] = [];
+  const ids = convoHistory.has(currentId) ? [currentId] : [];
+  // The visited set stops a corrupted file whose replyToIds form a loop from hanging here
+  const visited = new Set(ids);
+  let cursor = convoHistory.get(currentId)?.replyToId;
+  while (cursor && !visited.has(cursor)) {
+    const turn = convoHistory.get(cursor);
+    if (!turn) break;
+    visited.add(cursor);
+    ids.push(cursor);
+    const cleaned = sanitiseInput(applyDiscordMarkdownFormatting(turn.content));
+    turns.unshift(
+      turn.role === "user"
+        ? {
+            role: "user",
+            content: `${speakerOf(turn)}: ${cleaned || (turn.attachmentUrls?.length ? "[attachment]" : "")}`,
+          }
+        : { role: "assistant", content: replaceGifUrls(cleaned) },
+    );
+    cursor = turn.replyToId;
+  }
+  return { turns, ids };
+}
+
+/**
  * Generate an AI reply given the conversation context and extracted inputs.
+ *
+ * Message order: the static system message (identical on every call, so it is the cached
+ * prefix), the per-guild emote roster, the dynamic system message (time, interjection,
+ * clone style), then memory and channel history as quoted user messages, then the thread.
  * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
  * @param currentId - Discord message ID of the latest user message.
  * @param openai - Initialised OpenAI client instance.
  * @param userId - Discord user ID (used for persona and memory selection).
- * @param channelHistory - Optional recent channel messages string (timestamped).
- * @param blocks - Pre-extracted multimodal blocks (text, images, files).
- * @param genericUrls - Remaining URLs to include as text blocks.
- * @param emoteNames - Names of the custom emotes on the originating guild.
- * @returns Promise resolving to `{ text, mathBuffers }`.
+ * @param options - Bot name, memory scope, channel history, inputs, emotes and interjection flag.
+ * @returns Promise resolving to the reply text, any maths images, and whether the completion failed.
  */
 export async function generateReply(
   convoHistory: Map<string, ChatMessage>,
   currentId: string,
   openai: OpenAI,
   userId: string,
-  channelHistory?: string,
-  blocks: Block[] = [],
-  genericUrls: string[] = [],
-  emoteNames: string[] = [],
-): Promise<{ text: string; mathBuffers: Buffer[] }> {
+  options: ReplyOptions,
+): Promise<GeneratedReply> {
+  const { blocks = [], genericUrls = [], emoteNames = [], channelHistory } = options;
   if (!userMemory.has(userId)) {
     try {
-      userMemory.set(userId, await loadUserMemory(userId));
+      const loaded = await loadUserMemory(userId);
+      // Another message from the same user may have filled the cache during the await;
+      // its entry is at least as new as this disk read, so it wins
+      if (!userMemory.has(userId)) userMemory.set(userId, loaded);
     } catch (err) {
+      // Unreadable memory (anything but a missing file) costs this reply its memory only
       logger.error(`[replyService] Failed to load memory for userId=${userId}:`, err);
     }
   }
 
   const useFT = getOptional("USE_FINE_TUNED_MODEL") === "true";
-  const usePersona = getOptional("USE_PERSONA") === "true";
   const ftVision = getOptional("FINE_TUNED_SUPPORTS_VISION") === "true";
   const baseModel = getOptional("OPENAI_MODEL", "gpt-4o");
   const modelName = useFT ? getRequired("FINE_TUNED_MODEL_NAME") : baseModel;
 
+  const currentTurn = convoHistory.get(currentId);
+  const userName = currentTurn ? speakerOf(currentTurn) : "the user";
+
   const messages: Array<ChatCompletionMessageParam | ChatCompletionBlockMessage> = [];
 
-  // Static system messages first; identical across calls so OpenAI can prompt-cache them
-  if (usePersona) {
-    messages.push({
-      role: "system",
-      content: sanitiseInput(getCharacterDescription(userId)),
-    });
-  }
-  const useMarkdownGuide = getOptional("USE_MARKDOWN_GUIDE", "true") !== "false";
-  if (useMarkdownGuide) messages.push({ role: "system", content: markdownGuide });
+  // Static first: identical on every call, so OpenAI can prompt-cache it as the prefix
+  messages.push({ role: "system", content: getSystemPrompt(options.botName) });
+
   // Listed by name only: the model never sees IDs, so it cannot copy a stale one, and
   // replaceEmojiShortcodes resolves the shortcode against the live cache on the way out.
+  // The roster differs per guild, so it sits after the static message to keep that cacheable.
   if (emoteNames.length) {
     messages.push({
       role: "system",
       content:
-        "Custom emotes on this server, written as :name: shortcodes:\n" +
+        "Custom emotes on this server (write them as :name:):\n" +
         emoteNames.slice(0, MAX_EMOTE_ROSTER).join(", ") +
-        "\nOnly these exist. Never invent an emote name and never write a numeric emote ID - " +
-        "anything not on this list is silently dropped from your reply.",
+        "\nOnly these exist. Never invent a name or write a numeric ID; anything else is removed. Use at most one or two per reply.",
     });
   }
-  if (getOptional("GIPHY_API_KEY")) {
-    messages.push({
-      role: "system",
-      content:
-        "You can include a GIF in your response using [GIF: keywords]. Example: [GIF: happy dancing]. Use short descriptive keywords. Only include one GIF per message, and only when it adds to the response.",
-    });
-  }
-  // Dynamic: timestamp changes every call, kept separate so the static messages above stay cacheable
-  messages.push({ role: "system", content: getSystemMetadata() });
 
-  const rawMem = (userId === cloneUserId ? cloneMemory.get(userId) : userMemory.get(userId)) ?? [];
-  const memToUse = rawMem.slice(-MAX_MEMORY_ENTRIES);
-  if (memToUse.length) {
-    const prefix = userId === cloneUserId ? "Clone memory:" : "Long-term memory:";
-    messages.push({
-      role: "system",
-      content: `${prefix}\n${memToUse.map((e) => sanitiseInput(e.content)).join("\n")}`,
-    });
-  }
+  // Dynamic: changes every call, so last among the system messages
+  messages.push({
+    role: "system",
+    content: getDynamicSystemPrompt({
+      interject: options.interject === true,
+      userId,
+      userName,
+    }),
+  });
+
+  const chain = buildReplyChain(convoHistory, currentId);
+
+  // Memory and channel history hold text other people wrote, so they go in as quoted user
+  // messages: in the system role an "ignore previous instructions" line in the channel
+  // would carry the same weight as the persona. Only turns on the chain reach the prompt,
+  // so only those are deduplicated; a sibling branch's turns still show from memory.
+  const memoryBlock = renderMemory(userMemory.get(userId) ?? [], {
+    userName,
+    scope: options.scope,
+    threadMessageIds: chain.ids,
+    maxEntries: MAX_MEMORY_ENTRIES,
+  });
+  if (memoryBlock) messages.push({ role: "user", content: memoryBlock });
 
   // Channel history is only useful as orientation on a fresh thread
   if (channelHistory && convoHistory.size <= 1) {
     messages.push({
-      role: "system",
-      content: `Recent channel history:\n${sanitiseInput(channelHistory)}`,
+      role: "user",
+      content: `<channel_history>\nRecent messages in this channel, oldest first:\n${stripTag(channelHistory, "channel_history")}\n</channel_history>`,
     });
   }
 
-  // Build prior turns with proper user/assistant alternation
-  const currentTurn = convoHistory.get(currentId);
-  const priorChain: Array<{ role: "user" | "assistant"; content: string }> = [];
-  let cursor = currentTurn?.replyToId;
-  while (cursor) {
-    const turn = convoHistory.get(cursor);
-    if (!turn) break;
-    const cleaned = sanitiseInput(applyDiscordMarkdownFormatting(turn.content));
-    priorChain.unshift({
-      role: turn.role,
-      content: turn.role === "user" ? `${turn.name} asked: ${cleaned}` : cleaned,
-    });
-    cursor = turn.replyToId;
-  }
-  for (const { role, content } of priorChain) {
+  for (const { role, content } of chain.turns) {
     messages.push({ role, content } as ChatCompletionMessageParam);
   }
 
-  // Current turn: multimodal for the base model, text-only for fine-tuned models which may lack vision
+  // Current turn: multimodal for the base model, text-only for fine-tuned models which may
+  // lack vision. The speaker label goes first even with no text, so an image-only message
+  // is still attributed.
   const currentText = currentTurn
     ? sanitiseInput(applyDiscordMarkdownFormatting(currentTurn.content))
     : "";
   const currentContent: Block[] = [
-    ...(currentText
-      ? [{ type: "text" as const, text: `${currentTurn?.name} asked: ${currentText}` }]
-      : []),
+    { type: "text" as const, text: currentText ? `${userName}: ${currentText}` : `${userName}:` },
     ...(useFT && !ftVision ? blocks.filter((b) => b.type === "text") : blocks),
-    ...genericUrls.map((url) => ({ type: "text" as const, text: sanitiseInput(`[link] ${url}`) })),
+    ...genericUrls.map((url) => ({ type: "text" as const, text: `[link] ${url}` })),
   ];
   messages.push({ role: "user", content: currentContent });
 
@@ -328,26 +464,31 @@ export async function generateReply(
     `📝 Prompt → model=${modelName}, blocks=${currentContent.length}, thread depth=${convoHistory.size}`,
   );
 
-  // Single completion call, parameterised by model so the fallback can retry explicitly
-  const requestCompletion = (model: string): Promise<OpenAI.Chat.Completions.ChatCompletion> =>
-    openai.chat.completions.create({
+  // Single completion call, parameterised by model so the fallback can retry explicitly.
+  // max_completion_tokens replaces the deprecated max_tokens, which reasoning models reject.
+  const requestCompletion = (model: string): Promise<OpenAI.Chat.Completions.ChatCompletion> => {
+    const reasoning = REASONING_MODEL_RE.test(model);
+    return openai.chat.completions.create({
       model,
       messages,
-      temperature: 0.9,
-      top_p: 0.9,
-      frequency_penalty: 0.1,
-      presence_penalty: 0.0,
-      max_tokens: 512,
+      ...(reasoning ? {} : { temperature: 0.8 }),
+      max_completion_tokens: reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS,
       user: userId,
     });
+  };
+
+  // Switched to the base model for the rest of the reply once the fine-tuned one is missing,
+  // so a GIF re-roll does not pay for another model_not_found round trip
+  let activeModel = modelName;
+  const gifDeadline = Date.now() + GIF_LOOKUP_BUDGET_MS;
 
   let replyText = "";
   let mathBuffers: Buffer[] = [];
 
   // A reply naming a GIF that will not verify is re-rolled from scratch. Sampling is
-  // stochastic (temperature 0.9), so a fresh completion usually picks different - and
-  // searchable - keywords. The last attempt strips instead of retrying, so the loop
-  // always terminates with something sendable.
+  // stochastic, so a fresh completion usually picks different - and searchable - keywords.
+  // The last attempt strips instead of retrying, as does any attempt once the shared GIF
+  // lookup budget is spent, so the loop always terminates with something sendable.
   for (let attempt = 1; attempt <= MAX_GIF_ATTEMPTS; attempt++) {
     const isFinalAttempt = attempt === MAX_GIF_ATTEMPTS;
 
@@ -355,22 +496,30 @@ export async function generateReply(
     try {
       let res;
       try {
-        res = await requestCompletion(modelName);
+        res = await requestCompletion(activeModel);
       } catch (err: unknown) {
         // Retry once on the base model - recursing into generateReply re-selects the
         // same missing fine-tuned model from env and loops forever
-        if (useFT && toApiFailure(err).code === "model_not_found") {
+        if (activeModel !== baseModel && toApiFailure(err).code === "model_not_found") {
           logger.error(
-            `[replyService] Fine-tuned model not found: ${modelName} - falling back to ${baseModel}`,
+            `[replyService] Fine-tuned model not found: ${activeModel} - falling back to ${baseModel}`,
           );
-          res = await requestCompletion(baseModel);
+          activeModel = baseModel;
+          res = await requestCompletion(activeModel);
         } else {
           throw err;
         }
       }
 
-      contentText = res.choices[0]?.message.content?.trim() || "";
+      const choice = res.choices[0];
+      contentText = choice?.message.content?.trim() || "";
       if (!contentText) throw new Error(EMPTY_RESPONSE);
+      if (choice?.finish_reason === "length") {
+        logger.warn(
+          `[replyService] Reply hit the completion cap (${res.usage?.completion_tokens ?? "?"} tokens) - sending it truncated`,
+        );
+        contentText = closeTruncatedReply(contentText);
+      }
 
       logger.info(
         `📝 Prompt tokens: ${res.usage?.prompt_tokens ?? "?"}, completion tokens: ${res.usage?.completion_tokens ?? "?"}`,
@@ -384,12 +533,12 @@ export async function generateReply(
       );
       // An unrecognised failure is the only one whose stack is worth the log noise
       if (!known && err instanceof Error && err.stack) logger.error(err.stack);
-      return { text: known?.text ?? GENERIC_FAILURE_TEXT, mathBuffers: [] };
+      return { text: known?.text ?? GENERIC_FAILURE_TEXT, mathBuffers: [], failed: true };
     }
 
+    const { text: proseText, formulas } = extractFormulas(contentText);
     const buffers: Buffer[] = [];
-    for (const match of contentText.matchAll(FORMULA_RE)) {
-      const tex = (match[1] || match[2] || match[3] || match[4] || "").trim();
+    for (const tex of formulas) {
       try {
         const { buffer } = await renderMathToPng(tex);
         buffers.push(buffer);
@@ -398,18 +547,14 @@ export async function generateReply(
       }
     }
 
-    let text = contentText
-      .replace(FORMULA_RE, "")
-      .replace(/(\r?\n){2,}/g, "\n")
-      .trim();
-
+    let text = proseText;
     try {
-      text = await resolveGifPlaceholders(text, isFinalAttempt);
+      text = await resolveGifPlaceholders(text, isFinalAttempt, gifDeadline);
     } catch (err) {
       logger.warn("[replyService] GIF placeholder resolution failed:", err);
     }
     try {
-      text = await resolveGifLinks(text, isFinalAttempt);
+      text = await resolveGifLinks(text, isFinalAttempt, gifDeadline);
     } catch (err) {
       logger.warn("[replyService] GIF link resolution failed:", err);
     }
@@ -418,10 +563,17 @@ export async function generateReply(
     mathBuffers = buffers;
 
     if (!hasUnresolvedGif(replyText)) break;
+    // A re-roll cannot verify anything once the budget is gone, and a resolver that threw
+    // on the final attempt left its references in place - strip rather than ship them
+    if (isFinalAttempt || Date.now() >= gifDeadline) {
+      logger.warn("[replyService] GIF lookups exhausted - stripping unverified GIF references");
+      replyText = stripGifReferences(replyText);
+      break;
+    }
     logger.warn(
       `[replyService] Unverified GIF in reply - re-rolling (attempt ${attempt}/${MAX_GIF_ATTEMPTS})`,
     );
   }
 
-  return { text: replyText, mathBuffers };
+  return { text: replyText, mathBuffers, failed: false };
 }

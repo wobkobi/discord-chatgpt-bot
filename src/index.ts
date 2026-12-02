@@ -4,13 +4,14 @@
 // graceful shutdown.
 
 import { loadGuildConfigs } from "@/config/index";
-import { flushConversations, handleNewMessage, run } from "@/controllers/messageController";
+import { handleNewMessage, run } from "@/controllers/messageController";
 import { getOpenAIClient } from "@/services/openaiClient";
 import { initialiseCloneMemory } from "@/store/cloneMemory";
-import { initialiseUserMemory } from "@/store/userMemory";
+import { initialiseUserMemory, migrateUserMemoryFiles } from "@/store/userMemory";
 import { isBotReady, markBotReady } from "@/utils/botState";
 import { getOptional, getRequired } from "@/utils/env";
 import logger from "@/utils/logger";
+import { CRASH_SHUTDOWN_TIMEOUT_MS, shutdown, SHUTDOWN_TIMEOUT_MS } from "@/utils/shutdown";
 import {
   ChatInputCommandInteraction,
   Client,
@@ -26,12 +27,6 @@ import {
 import { existsSync, readdirSync } from "fs";
 import { join, resolve } from "path";
 import { fileURLToPath, pathToFileURL } from "url";
-
-/** Longest a shutdown waits on the conversation flush; Docker kills the container after 10s. */
-const SHUTDOWN_FLUSH_TIMEOUT_MS = 5000;
-
-/** Shorter cap after an uncaught exception, since the process state is already suspect. */
-const CRASH_FLUSH_TIMEOUT_MS = 2000;
 
 // Determine environment and command path
 const BOT_TOKEN = getRequired("BOT_TOKEN");
@@ -61,29 +56,6 @@ declare module "discord.js" {
   }
 }
 
-/**
- * Flush pending conversation saves, giving up after a deadline so a hung disk cannot
- * block shutdown. Failures are logged, never thrown.
- * @param timeoutMs - Maximum time to wait for the flush.
- * @returns Promise that resolves once the flush finishes or the deadline passes.
- */
-async function flushWithTimeout(timeoutMs: number): Promise<void> {
-  let timer: NodeJS.Timeout | undefined;
-  const deadline = new Promise<void>((resolveDeadline) => {
-    timer = setTimeout(() => {
-      logger.warn(`[index] Conversation flush did not finish within ${timeoutMs}ms`);
-      resolveDeadline();
-    }, timeoutMs);
-  });
-  try {
-    await Promise.race([flushConversations(), deadline]);
-  } catch (err) {
-    logger.error("[index] Failed to flush conversations:", err);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 void (async () => {
   // The image bakes in GIT_SHA, so a restart that kept the old image can be told apart
   // from one that pulled a new build. Unset when running from a plain checkout.
@@ -110,6 +82,9 @@ void (async () => {
       GatewayIntentBits.GuildExpressions,
     ],
     partials: [Partials.Channel],
+    // Model output can echo @everyone, @here or a role mention typed by a user; only user
+    // mentions and the reply ping are allowed to notify anyone
+    allowedMentions: { parse: ["users"], repliedUser: true },
   });
   // Set before login so command registration can use client.rest
   client.rest.setToken(BOT_TOKEN);
@@ -166,17 +141,31 @@ void (async () => {
   let messageHandler: (message: Message) => Promise<void>;
 
   // Set up event listeners for client readiness, messages, and interactions
+  // Each startup step is guarded so a failure is logged instead of escaping as an unhandled
+  // rejection, and the bot still goes ready: ignoring every message is worse than running
+  // with one step degraded.
   client.once("clientReady", async () => {
     logger.info(`🤖 Logged in as ${client.user!.tag}`);
-
-    await registerGlobalCommands();
-    initialiseUserMemory();
-    initialiseCloneMemory();
-
     messageHandler = handleNewMessage(openai, client);
     logger.info("🔄 Message handler initialised.");
 
-    await run(client);
+    try {
+      await registerGlobalCommands();
+      initialiseUserMemory();
+      initialiseCloneMemory();
+    } catch (err) {
+      logger.error("[index] Startup step failed after login:", err);
+    }
+    // Background, not awaited: it holds each user lock only for that file, and the renderer
+    // reads legacy entries meanwhile, so readiness does not have to wait for every file
+    void migrateUserMemoryFiles().catch((err: unknown) => {
+      logger.error("[index] Memory migration failed:", err);
+    });
+    try {
+      await run(client);
+    } catch (err) {
+      logger.error("[index] Conversation preload failed:", err);
+    }
     markBotReady();
     logger.info("✅ Bot is now ready to handle messages.");
   });
@@ -195,6 +184,21 @@ void (async () => {
     if (!interaction.isChatInputCommand()) return;
     const command = client.commands.get(interaction.commandName);
     if (!command) return;
+
+    // Before startup finishes or once shutdown has begun, decline everything except /stop:
+    // a reply started mid-shutdown could be cut off by the exit, and /stop's own shutdown
+    // call is a no-op when one is already under way
+    if (!isBotReady() && interaction.commandName !== "stop") {
+      try {
+        await interaction.reply({
+          content: "⏳ I'm starting up or shutting down - try again in a moment.",
+          flags: MessageFlags.Ephemeral,
+        });
+      } catch (err) {
+        logger.warn(`[index] Could not decline /${interaction.commandName}:`, err);
+      }
+      return;
+    }
 
     try {
       await command.execute(interaction);
@@ -221,27 +225,6 @@ void (async () => {
     }
   });
 
-  let shuttingDown = false;
-
-  /**
-   * Flush conversations, destroy the client and exit. Runs at most once: a second signal
-   * or a crash during shutdown leaves the first run to finish.
-   * @param exitCode - Process exit code.
-   * @param flushTimeoutMs - Maximum time to wait for the conversation flush.
-   * @returns Promise that resolves early when a shutdown is already under way; otherwise the process exits first.
-   */
-  async function shutdown(exitCode: number, flushTimeoutMs: number): Promise<void> {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await flushWithTimeout(flushTimeoutMs);
-    try {
-      await client.destroy();
-    } catch (err) {
-      logger.error("[index] Error during client.destroy():", err);
-    }
-    process.exit(exitCode);
-  }
-
   // Rejections are logged only. An uncaught exception leaves the process in an unknown
   // state, so exit non-zero and let Docker's restart policy bring up a clean one.
   // `docker stop` sends SIGTERM, and as PID 1 with no handler Node would ignore it until
@@ -251,12 +234,12 @@ void (async () => {
   });
   process.on("uncaughtException", (err) => {
     logger.error("Uncaught exception, exiting:", err);
-    void shutdown(1, CRASH_FLUSH_TIMEOUT_MS);
+    void shutdown(client, 1, CRASH_SHUTDOWN_TIMEOUT_MS);
   });
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.on(signal, () => {
       logger.info(`🛑 ${signal} received, shutting down...`);
-      void shutdown(0, SHUTDOWN_FLUSH_TIMEOUT_MS);
+      void shutdown(client, 0, SHUTDOWN_TIMEOUT_MS);
     });
   }
 

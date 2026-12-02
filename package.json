@@ -1,10 +1,10 @@
 {
   "name": "discord-chatgpt-bot",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node -e \"fs.rmSync('build',{recursive:true,force:true,maxRetries:10,retryDelay:200});fs.rmSync('tsconfig.tsbuildinfo',{force:true})\" && tsc && tsc-alias",
+    "build": "node -e \"fs.rmSync('build',{recursive:true,force:true,maxRetries:10,retryDelay:200});fs.rmSync('tsconfig.tsbuildinfo',{force:true})\" && tsc && tsc-alias && node -e \"fs.cpSync('src/config/markdownGuide.txt','build/config/markdownGuide.txt')\"",
     "dev": "tsx watch src/index.ts",
     "format": "prettier --write \"**/*.{js,mjs,cjs,ts,md,json,yml,yaml}\"",
     "format:check": "prettier --check \"**/*.{js,mjs,cjs,ts,md,json,yml,yaml}\"",
@@ -45,6 +45,7 @@
     "openai": "^7.62.0",
     "sanitize-html": "^2.18.2",
     "sharp": "^0.35.5",
+    "undici": "^7.18.2",
     "winston": "^3.19.0",
     "winston-daily-rotate-file": "^5.0.0"
   },

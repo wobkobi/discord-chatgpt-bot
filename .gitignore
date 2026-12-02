@@ -15,7 +15,6 @@ yarn.lock
 
 # config - user-specific files are gitignored, examples are committed
 /src/config/persona.json
-/src/config/markdownGuide.md
 
 # typescript
 *.tsbuildinfo

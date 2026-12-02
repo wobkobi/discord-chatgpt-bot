@@ -2,12 +2,7 @@
 // Slash command to configure how often the bot randomly interjects when not mentioned.
 // Restricted to the bot owner or server administrators. Stores a "1 in N" chance (minimum N=50).
 
-import {
-  defaultCooldownConfig,
-  defaultInterjectionRate,
-  guildConfigs,
-  saveGuildConfigs,
-} from "@/config/index";
+import { defaultCooldownConfig, guildConfigs, saveGuildConfigs } from "@/config/index";
 import { getRequired } from "@/utils/env";
 import logger from "@/utils/logger";
 import {
@@ -85,14 +80,28 @@ export async function execute(interaction: ChatInputCommandInteraction): Promise
     return;
   }
 
-  const existing = guildConfigs.get(guildId) ?? {
-    cooldown: defaultCooldownConfig,
-    interjectionRate: defaultInterjectionRate,
+  const previous = guildConfigs.get(guildId);
+  // A new object rather than an in-place edit, so a failed save can restore the old one
+  const newConfig = {
+    cooldown: previous?.cooldown ?? defaultCooldownConfig,
+    interjectionRate: rate,
   };
 
-  existing.interjectionRate = rate;
-  guildConfigs.set(guildId, existing);
-  await saveGuildConfigs();
+  guildConfigs.set(guildId, newConfig);
+  try {
+    await saveGuildConfigs();
+  } catch {
+    // Roll back so memory matches disk, unless another command has replaced it since
+    if (guildConfigs.get(guildId) === newConfig) {
+      if (previous) guildConfigs.set(guildId, previous);
+      else guildConfigs.delete(guildId);
+    }
+    await interaction.reply({
+      content: "⚠️ Could not save the new interjection rate. Nothing was changed.",
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
   logger.info(`[setinterjection] Guild ${guildId} interjection rate set to 1 in ${rate}`);
 
   await interaction.reply({

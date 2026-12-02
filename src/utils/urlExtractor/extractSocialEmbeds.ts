@@ -15,7 +15,11 @@ const PROVIDERS = [
   { name: "twitter", re: /https?:\/\/(?:www\.)?(?:twitter|x)\.com\/\S+\/status\/\d+/gi },
   { name: "youtube", re: /https?:\/\/(?:youtu\.be\/|www\.youtube\.com\/watch\?v=)\S+/gi },
   { name: "reddit", re: /https?:\/\/(?:www\.)?reddit\.com\/r\/\S+\/comments\/\S+/gi },
-  { name: "instagram", re: /https?:\/\/(?:www\.)?(?:instagram|instagr\.am)\/[pr]eels?\/\S+/gi },
+  // Posts live under /p/, clips under /reel/ (or the /reels/ feed); instagr.am is the short domain
+  {
+    name: "instagram",
+    re: /https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/(?:p|reels?)\/\S+/gi,
+  },
   { name: "tiktok", re: /https?:\/\/(?:[\w.-]+\.)?tiktok\.com\/\S+/gi },
 ];
 

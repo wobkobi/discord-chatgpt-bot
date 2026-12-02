@@ -4,7 +4,10 @@
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import logger from "@/utils/logger";
+import { isPrivateHost, readBodyCapped, safeFetch } from "@/utils/urlExtractor/safeFetch";
 import { Message } from "discord.js";
+
+export { isPrivateAddress, isPrivateHost } from "@/utils/urlExtractor/safeFetch";
 
 /**
  * Hosts whose image URLs are passed to the model directly instead of being downloaded
@@ -18,66 +21,56 @@ const TRUSTED_IMAGE_HOST_RE =
 /** Largest untrusted image the bot will download and inline as base64. */
 const MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024;
 
-/** Abort untrusted image downloads that take longer than this. */
+/** Abort untrusted image downloads (redirect and body read included) after this long. */
 const FETCH_TIMEOUT_MS = 10_000;
 
 /**
- * Detect hostnames that point at loopback, private, or link-local addresses. The bot
- * fetches user-supplied URLs, so without this a message could aim it at internal
- * services (SSRF). Covers name and IP-literal forms only; DNS-level tricks are out of
- * scope for a chat bot.
- * @param hostname - Hostname from a parsed URL (IPv6 literals keep their brackets).
- * @returns True when the host must not be fetched.
+ * Identify an image by its leading bytes, limited to the formats OpenAI vision accepts
+ * (PNG, JPEG, WebP, GIF). The server's Content-Type is not trusted: a .png URL can serve
+ * SVG or HTML, and sending a mislabelled data URL makes OpenAI reject the whole request.
+ * @param buf - Downloaded body.
+ * @returns The MIME type to put in the data URL, or null for anything else.
  */
-export function isPrivateHost(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return true;
-  if (host.includes(":")) {
-    return host === "::1" || host === "::" || /^(?:fe80|fc|fd)/.test(host);
+function sniffImageType(buf: Buffer): string | null {
+  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return "image/png";
   }
-  const octets = host.split(".").map(Number);
-  if (octets.length === 4 && octets.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-    // The length check above guarantees four octets; the default only satisfies the type.
-    const [a, b = 0] = octets;
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
-    );
-  }
-  return false;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  const head = buf.subarray(0, 12).toString("latin1");
+  if (head.startsWith("GIF87a") || head.startsWith("GIF89a")) return "image/gif";
+  if (head.startsWith("RIFF") && head.slice(8, 12) === "WEBP") return "image/webp";
+  return null;
 }
 
 /**
- * Fetch an untrusted image URL without letting a redirect reach the private network. Redirects
- * are handled manually: a public URL could otherwise 302 to a LAN address and bypass
- * {@link isPrivateHost}. At most one hop is followed, and its target host is re-checked.
- * @param url - Public image URL that already passed the private-host check.
- * @returns The final response (the redirect target when one was followed).
+ * Download an untrusted image through the SSRF-guarded fetch and return it as a data URL.
+ * @param url - Public image URL.
+ * @returns A base64 data URL in a format OpenAI vision accepts.
+ * @throws {Error} When the fetch fails, the body is over the cap, or the format is unsupported.
  */
-async function fetchPublicImage(url: string): Promise<Response> {
-  const res = await fetch(url, {
-    redirect: "manual",
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-  });
-  if (res.status < 300 || res.status >= 400) return res;
-
-  const location = res.headers.get("location");
-  if (!location) throw new Error(`Redirect ${res.status} without Location`);
-  const target = new URL(location, url);
-  if (!/^https?:$/.test(target.protocol) || isPrivateHost(target.hostname)) {
-    throw new Error(`Redirect to blocked target ${target.hostname}`);
+async function inlineImage(url: string): Promise<string> {
+  const res = await safeFetch(url, { timeoutMs: FETCH_TIMEOUT_MS });
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw new Error(`HTTP ${res.status}`);
   }
-  return fetch(target, { redirect: "manual", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  const declared = Number(res.headers.get("content-length") || 0);
+  if (declared > MAX_INLINE_IMAGE_BYTES) {
+    await res.body?.cancel();
+    throw new Error(`Too large: ${declared} bytes`);
+  }
+  const buf = await readBodyCapped(res, MAX_INLINE_IMAGE_BYTES);
+  const type = sniffImageType(buf);
+  if (!type)
+    throw new Error(`Unsupported format (content-type ${res.headers.get("content-type")})`);
+  return `data:${type};base64,${buf.toString("base64")}`;
 }
 
 /**
  * Extracts inline images from message text, embedding trusted hosts directly and inlining
- * others as base64. Untrusted downloads are capped in size, time-limited, and blocked from
- * private network addresses, including via a redirect.
+ * others as base64. Untrusted downloads go through {@link safeFetch}, so they are capped in
+ * size, time-limited, and blocked from private network addresses, including via DNS or a
+ * redirect. A link that cannot be inlined becomes a text note rather than an image block.
  * @param message - The incoming Discord.js Message.
  * @param blocks - Array to append image_url Blocks.
  * @param seen - Set of URL keys already included.
@@ -114,23 +107,12 @@ export async function extractInlineImages(
       continue;
     } else {
       try {
-        const res = await fetchPublicImage(rawUrl);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const contentType = res.headers.get("content-type") || "";
-        if (!contentType.startsWith("image/")) throw new Error(`Not an image: ${contentType}`);
-        const declared = Number(res.headers.get("content-length") || 0);
-        if (declared > MAX_INLINE_IMAGE_BYTES) throw new Error(`Too large: ${declared} bytes`);
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.byteLength > MAX_INLINE_IMAGE_BYTES) {
-          throw new Error(`Too large: ${buf.byteLength} bytes`);
-        }
-        blocks.push({
-          type: "image_url",
-          image_url: { url: `data:${contentType};base64,${buf.toString("base64")}` },
-        });
+        blocks.push({ type: "image_url", image_url: { url: await inlineImage(rawUrl) } });
       } catch (err) {
-        blocks.push({ type: "image_url", image_url: { url: rawUrl } });
-        logger.warn(`[extractInlineImages] Failed to inline ${rawUrl}, using raw URL`, err);
+        // Never fall back to the raw URL as an image: OpenAI fetches it itself, and one
+        // unreachable or non-image URL fails the entire request with invalid_image_url
+        blocks.push({ type: "text", text: `[image link that could not be loaded] ${rawUrl}` });
+        logger.warn(`[extractInlineImages] Failed to inline ${rawUrl}:`, err);
       }
     }
 

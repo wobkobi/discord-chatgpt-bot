@@ -1,0 +1,387 @@
+// src/services/promptFormat.ts
+// Pure text helpers for prompt assembly: long-term memory rendering (current and legacy
+// entry formats), channel history lines, mention resolution, truncation and the current-time
+// line. Nothing here touches Discord or OpenAI, so the smoke test exercises it directly.
+
+import { GeneralMemoryEntry } from "@/types/memory";
+import { DateTime } from "luxon";
+
+/** Longest user message kept in long-term memory, in characters. */
+export const MEMORY_USER_MAX_CHARS = 500;
+
+/** Longest bot reply kept in long-term memory, in characters. */
+export const MEMORY_REPLY_MAX_CHARS = 300;
+
+/** Longest channel history line, in characters of message text. */
+const CHANNEL_LINE_MAX_CHARS = 200;
+
+/** Total channel history budget: characters, then lines, whichever runs out first. */
+const CHANNEL_HISTORY_MAX_CHARS = 1500;
+const CHANNEL_HISTORY_MAX_LINES = 15;
+
+/** Discord epoch (2015-01-01T00:00:00Z) in ms; snowflake timestamps count from here. */
+const DISCORD_EPOCH = 1420070400000n;
+
+/**
+ * Matches a fenced code block. An unclosed fence runs to the end of the text, which is how
+ * Discord renders a reply cut off mid-block.
+ */
+const FENCED_BLOCK_RE = /```([\s\S]*?)(?:```|$)/g;
+
+/** Matches a custom emote tag, static or animated; group 1 is the name. */
+const EMOTE_TAG_RE = /<a?:(\w+):\d+>/g;
+
+/**
+ * Matches any Tenor, Giphy or Klipy link: page links and media CDN hosts alike
+ * (media.tenor.com, media1.giphy.com, i.giphy.com, static.klipy.com). The URL stops at
+ * whitespace or at a closing bracket so markdown such as `[x](url)` keeps its bracket.
+ */
+const GIF_URL_RE = /https?:\/\/(?:[\w-]+\.)*(?:tenor|giphy|klipy)\.com(?:\/[^\s<>)\]]*)?/gi;
+
+/** User and role mention tags; whatever was resolvable has been resolved upstream. */
+const MENTION_TAG_RE = /<@[!&]?\d+>/g;
+
+/** Display names for the mention IDs a message carries. */
+export interface MentionNames {
+  /** User ID to display name. */
+  users: ReadonlyMap<string, string>;
+  /** Role ID to role name. */
+  roles: ReadonlyMap<string, string>;
+  /** Channel ID to channel name. */
+  channels: ReadonlyMap<string, string>;
+}
+
+/** Options for {@link renderMemory}. */
+export interface MemoryRenderOptions {
+  /** Display name of the user the memory belongs to; labels every user line. */
+  userName: string;
+  /** Scope of the current reply: a guild ID, "dm" or "ask". */
+  scope: string;
+  /** IDs of every message in the current thread; entries for these are already in the prompt. */
+  threadMessageIds: Iterable<string>;
+  /** Most lines to render, newest kept. */
+  maxEntries?: number;
+  /** IANA zone for the timestamps; defaults to the process zone (TZ). */
+  zone?: string;
+}
+
+/** One message in the channel history, as {@link formatChannelHistoryLine} takes it. */
+export interface ChannelHistoryMessage {
+  /** When the message was sent, in ms since the epoch. */
+  timestamp: number;
+  /** "You" for the bot's own messages, otherwise the author's display name. */
+  speaker: string;
+  /** Message text with mentions already resolved. */
+  content: string;
+  /** True when the message carries attachments or stickers. */
+  hasAttachment: boolean;
+  /** Current time in ms, used to decide whether the date is needed. */
+  now: number;
+  /** IANA zone for the time; defaults to the process zone (TZ). */
+  zone?: string;
+}
+
+/**
+ * Read the creation time out of a Discord snowflake ID.
+ * @param id - Message ID.
+ * @returns Creation time in ms since the epoch, or undefined when `id` is not a snowflake.
+ */
+export function snowflakeTime(id: string): number | undefined {
+  if (!/^\d{15,20}$/.test(id)) return undefined;
+  return Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
+}
+
+/**
+ * Cut text to a length, ending in an ellipsis when anything was removed. Counts code points
+ * so an emoji is never split into a lone surrogate, which the API rejects as invalid UTF-8.
+ * @param text - Text to shorten.
+ * @param max - Longest result, ellipsis included.
+ * @returns The text unchanged when it fits, otherwise its start plus "…".
+ */
+export function truncateForMemory(text: string, max: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= max) return text;
+  return `${chars
+    .slice(0, Math.max(0, max - 1))
+    .join("")
+    .trimEnd()}…`;
+}
+
+/**
+ * Replace every Tenor, Giphy and Klipy link with "[GIF]". The model only needs to know a GIF
+ * was there; a raw CDN URL in its context invites it to write links of its own.
+ * @param text - Text that may contain GIF links.
+ * @returns The text with each GIF link replaced.
+ */
+export function replaceGifUrls(text: string): string {
+  return text.replace(GIF_URL_RE, "[GIF]");
+}
+
+/**
+ * Remove a pseudo-XML tag, opening or closing, so quoted text cannot end the block it is
+ * quoted in and smuggle the rest out as instructions.
+ * @param text - Text to clean.
+ * @param tag - Tag name, such as "memory".
+ * @returns The text with every `<tag>` and `</tag>` removed, in any case or spacing.
+ */
+export function stripTag(text: string, tag: string): string {
+  return text.replace(new RegExp(`<\\s*/?\\s*${tag}\\s*>`, "gi"), "");
+}
+
+/**
+ * Collapse message text to a single line for memory or channel history. Fenced code becomes
+ * "[code block, N lines]", emote tags become ":name:", GIF links become "[GIF]", unresolved
+ * mention tags are dropped, and line breaks become " / ".
+ *
+ * Code goes first so the later passes never rewrite anything inside it. The first line of a
+ * fence is a language tag only when it is a single word, so "js" is not counted as a line.
+ * @param text - Raw message text.
+ * @returns One line of text, possibly empty.
+ */
+export function flattenForMemory(text: string): string {
+  return text
+    .replace(FENCED_BLOCK_RE, (_match, inner: string) => {
+      const body = inner.replace(/^[\w+#.-]*\r?\n/, "").trim();
+      const lines = body ? body.split(/\r?\n/).length : 0;
+      return `\n[code block, ${lines} line${lines === 1 ? "" : "s"}]\n`;
+    })
+    .replace(EMOTE_TAG_RE, ":$1:")
+    .replace(GIF_URL_RE, "[GIF]")
+    .replace(MENTION_TAG_RE, "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+/g, " ").trim())
+    .filter(Boolean)
+    .join(" / ");
+}
+
+/**
+ * Tidy a thread turn for the prompt: emote tags become ":name:" so the model sees the
+ * shortcode form it is asked to write, and any mention tag still raw at this point (one the
+ * message could not resolve, or one from a thread saved before resolution) is dropped.
+ * @param text - Turn text.
+ * @returns The cleaned text.
+ */
+export function sanitiseInput(text: string): string {
+  return text.replace(MENTION_TAG_RE, "").replace(EMOTE_TAG_RE, ":$1:").trim();
+}
+
+/**
+ * Replace mention tags with readable names: `<@id>` becomes "@Name", `<@&id>` "@role" and
+ * `<#id>` "#channel". User and role mentions that cannot be resolved are dropped, since a
+ * bare ID means nothing to the model; an unknown channel tag is left for the reader.
+ * @param text - Message text with Discord mention tags.
+ * @param names - Names the message's mention collections supply.
+ * @returns The text with mentions resolved.
+ */
+export function resolveMentions(text: string, names: MentionNames): string {
+  return text
+    .replace(/<@!?(\d+)>/g, (_m, id: string) => {
+      const name = names.users.get(id);
+      return name ? `@${name}` : "";
+    })
+    .replace(/<@&(\d+)>/g, (_m, id: string) => {
+      const name = names.roles.get(id);
+      return name ? `@${name}` : "";
+    })
+    .replace(/<#(\d+)>/g, (match, id: string) => {
+      const name = names.channels.get(id);
+      return name ? `#${name}` : match;
+    });
+}
+
+/**
+ * Bring a stored memory entry to the current shape. Entries written before roles were
+ * stored hold only `{timestamp, content}`, with the speaker encoded as a prefix:
+ * "Name said: ..." for the user, "Replied: ..." for the bot, and "🔖 ..." for a thread
+ * summary. A summary repeats lines that are already in memory, so it is dropped, and so is a
+ * "Replied: ⚠️ ..." entry, which is a stored OpenAI failure notice rather than a reply.
+ *
+ * The name before " said: " is capped and may not contain a colon or newline (Discord
+ * usernames cannot contain a colon), so a message that merely contains "said:" later on is
+ * not split. Unrecognised legacy content keeps no role and renders without a speaker.
+ * @param entry - Entry as loaded from disk.
+ * @returns The entry with role and name filled in, or null for a legacy summary or error notice.
+ */
+export function parseLegacyEntry(entry: GeneralMemoryEntry): GeneralMemoryEntry | null {
+  if (entry.role) return entry;
+  const { content } = entry;
+  if (content.startsWith("🔖")) return null;
+  if (content.startsWith("Replied:")) {
+    const reply = content.replace(/^Replied: ?/, "");
+    // Legacy saves stored OpenAI failure notices as replies; every one starts with the
+    // warning sign, and as memory they only teach the model to repeat the error
+    if (reply.startsWith("⚠️")) return null;
+    return { ...entry, role: "assistant", content: reply };
+  }
+  const said = /^([^\n:]{1,64}?) said: ([\s\S]*)$/.exec(content);
+  if (said?.[1] && said[2] !== undefined) {
+    return { ...entry, role: "user", name: said[1], content: said[2] };
+  }
+  return entry;
+}
+
+/**
+ * Rewrite legacy memory entries in the structured format, for saving back to disk. "Name
+ * said: " and "Replied: " prefixes become `role` and `name`, summary lines are dropped, and
+ * converted text gets the same GIF-link replacement and length caps as new entries. Entries
+ * with no recognisable prefix and entries already structured are kept unchanged. Scope
+ * cannot be recovered, so converted entries still show in every scope.
+ * @param entries - Memory entries as loaded from disk, oldest first.
+ * @returns The migrated entries, or null when nothing needed changing.
+ */
+export function migrateMemoryEntries(
+  entries: readonly GeneralMemoryEntry[],
+): GeneralMemoryEntry[] | null {
+  let changed = false;
+  const out: GeneralMemoryEntry[] = [];
+  for (const raw of entries) {
+    if (raw.role) {
+      out.push(raw);
+      continue;
+    }
+    const parsed = parseLegacyEntry(raw);
+    if (!parsed) {
+      changed = true;
+      continue;
+    }
+    if (!parsed.role) {
+      out.push(raw);
+      continue;
+    }
+    const max = parsed.role === "assistant" ? MEMORY_REPLY_MAX_CHARS : MEMORY_USER_MAX_CHARS;
+    out.push({ ...parsed, content: truncateForMemory(replaceGifUrls(parsed.content), max) });
+    changed = true;
+  }
+  return changed ? out : null;
+}
+
+/**
+ * Render long-term memory as one quoted block for a user message.
+ *
+ * Filtering, in order: legacy summaries are dropped; entries from another scope are hidden
+ * (a DM fact never surfaces in a guild), while legacy entries with no scope show everywhere;
+ * entries already in the current thread are skipped so the model does not see a turn twice.
+ * Current entries are matched by message ID. Legacy entries carry no ID, so anything stored
+ * at or after the thread's oldest message is assumed to belong to it - the save timestamp
+ * always follows the message it records.
+ * @param entries - Memory entries, oldest first.
+ * @param options - Speaker name, scope, current thread IDs, cap and zone.
+ * @returns The `<memory>` block, or null when no lines survive.
+ */
+export function renderMemory(
+  entries: readonly GeneralMemoryEntry[],
+  options: MemoryRenderOptions,
+): string | null {
+  const threadIds = new Set(options.threadMessageIds);
+  let oldestThreadTime: number | undefined;
+  for (const id of threadIds) {
+    const time = snowflakeTime(id);
+    if (time !== undefined && (oldestThreadTime === undefined || time < oldestThreadTime)) {
+      oldestThreadTime = time;
+    }
+  }
+  const zone = options.zone ? { zone: options.zone } : {};
+
+  const lines: string[] = [];
+  for (const raw of entries) {
+    const entry = parseLegacyEntry(raw);
+    if (!entry) continue;
+    if (entry.scope !== undefined && entry.scope !== options.scope) continue;
+    if (entry.messageId !== undefined) {
+      if (threadIds.has(entry.messageId)) continue;
+    } else if (oldestThreadTime !== undefined && entry.timestamp >= oldestThreadTime) {
+      continue;
+    }
+    const text = flattenForMemory(entry.content);
+    if (!text) continue;
+    // A user's memory only ever holds their own messages, so every user line gets their
+    // current name: legacy lines carry the username and older ones a since-changed nickname,
+    // and mixed labels would read as several different people
+    const speaker =
+      entry.role === "assistant" ? "You" : entry.role === "user" ? options.userName : undefined;
+    const time = Number.isFinite(entry.timestamp)
+      ? `[${DateTime.fromMillis(entry.timestamp, zone).setLocale("en").toFormat("d MMM HH:mm")}] `
+      : "";
+    lines.push(`- ${time}${speaker ? `${speaker}: ` : ""}${text}`);
+  }
+
+  const kept = options.maxEntries === undefined ? lines : lines.slice(-options.maxEntries);
+  if (!kept.length) return null;
+  const body = stripTag(
+    `Earlier conversations with ${options.userName}, oldest first:\n${kept.join("\n")}`,
+    "memory",
+  );
+  return `<memory>\n${body}\n</memory>`;
+}
+
+/**
+ * Format one channel message as a history line: "[HH:mm] Name: text", with the date added
+ * when the message is not from today in the given zone.
+ * @param message - Timestamp, speaker, resolved text, attachment flag, current time and zone.
+ * @returns The line, or null when the message has neither text nor attachments.
+ */
+export function formatChannelHistoryLine(message: ChannelHistoryMessage): string | null {
+  let text = stripTag(flattenForMemory(message.content), "channel_history");
+  if (!text) {
+    if (!message.hasAttachment) return null;
+    text = "[attachment]";
+  }
+  const zone = message.zone ? { zone: message.zone } : {};
+  const sent = DateTime.fromMillis(message.timestamp, zone).setLocale("en");
+  const today = DateTime.fromMillis(message.now, zone);
+  const time = sent.toFormat(sent.hasSame(today, "day") ? "HH:mm" : "d MMM HH:mm");
+  const speaker = stripTag(message.speaker, "channel_history");
+  return `[${time}] ${speaker}: ${truncateForMemory(text, CHANNEL_LINE_MAX_CHARS)}`;
+}
+
+/**
+ * Keep the newest channel history lines that fit the character and line budget.
+ * @param newestFirst - Formatted lines, newest first.
+ * @returns The kept lines oldest first, joined by newlines; empty when none fit.
+ */
+export function joinChannelHistory(newestFirst: readonly string[]): string {
+  const kept: string[] = [];
+  let total = 0;
+  for (const line of newestFirst) {
+    if (kept.length >= CHANNEL_HISTORY_MAX_LINES) break;
+    if (total + line.length > CHANNEL_HISTORY_MAX_CHARS) break;
+    total += line.length + 1;
+    kept.push(line);
+  }
+  return kept.reverse().join("\n");
+}
+
+/**
+ * Locales tried, in order, for a short zone name. Intl only abbreviates a zone in a locale
+ * that uses it - en-US renders Pacific/Auckland as "GMT+13", en-NZ as "NZDT" - so each is
+ * tried until one gives letters rather than an offset.
+ */
+const ZONE_NAME_LOCALES = ["en-NZ", "en-AU", "en-GB", "en-US"];
+
+/**
+ * Format the current-time line: weekday, date, minute-precision time and zone abbreviation,
+ * such as "Wednesday 2 December 2026, 14:07 NZDT".
+ * @param ms - Time to format, in ms since the epoch.
+ * @param zone - IANA zone; defaults to the process zone (TZ).
+ * @returns The formatted time.
+ */
+export function formatCurrentTime(ms: number, zone?: string): string {
+  const dt = DateTime.fromMillis(ms, zone ? { zone } : {});
+  const abbreviation =
+    ZONE_NAME_LOCALES.map((locale) => dt.setLocale(locale).toFormat("ZZZZ")).find((name) =>
+      /^[A-Z]{2,5}$/.test(name),
+    ) ?? dt.toFormat("'UTC'ZZ");
+  return `${dt.setLocale("en").toFormat("cccc d LLLL yyyy, HH:mm")} ${abbreviation}`;
+}
+
+/**
+ * Make a reply cut off by the token limit safe to send: an unclosed fenced code block is
+ * closed (otherwise Discord renders the rest of the message, and the ellipsis, as code)
+ * and an ellipsis marks the cut.
+ * @param text - Truncated completion text.
+ * @returns The text with any open fence closed and "…" appended.
+ */
+export function closeTruncatedReply(text: string): string {
+  const fences = text.match(/```/g)?.length ?? 0;
+  return fences % 2 === 1 ? `${text}\n\`\`\`\n…` : `${text}…`;
+}
