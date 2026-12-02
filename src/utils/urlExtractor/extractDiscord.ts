@@ -32,17 +32,17 @@ const IMAGE_STICKER_FORMATS = new Set([
 ]);
 
 /**
- * Captures Discord sticker images as image_url blocks; Lottie stickers become a text note.
+ * Captures Discord stickers as a name note plus the image, so the model knows which sticker
+ * it is looking at; Lottie stickers cannot be sent as images and get the note alone.
  * @param message - The incoming Discord.js Message.
  * @param blocks - Array to append Block objects.
  * @param seen - Set of image URL keys already processed.
  */
 export function extractStickers(message: Message, blocks: Block[], seen: Set<string>): void {
   for (const sticker of message.stickers.values()) {
+    blocks.push({ type: "text", text: `[sticker: ${sticker.name}]` });
     if (IMAGE_STICKER_FORMATS.has(sticker.format)) {
       blocks.push({ type: "image_url", image_url: { url: sticker.url } });
-    } else {
-      blocks.push({ type: "text", text: `[sticker: ${sticker.name}]` });
     }
     seen.add(stripQuery(sticker.url));
   }

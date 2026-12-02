@@ -98,6 +98,10 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
 - **Memory**: Each exchange is saved per user (encrypted, capped at 4,000 characters) and shown to
   the model as dated notes, kept separate per server, DM and `/ask`. Threads reset after 10
   messages.
+- **Emotes and stickers**: In a server, the bot is told the names of that server's custom emotes and
+  stickers and can use them. It sends at most one sticker per reply, only from the current server;
+  stickers from other servers and Discord's default stickers are never used. Stickers people send
+  reach the model as their name plus the image.
 - **Logging**: Daily-rotating logs in `logs/`, level set by `LOG_LEVEL`.
 - **Persona file**: Loaded from `PERSONA_FILE` if set, then `data/persona.json`, then
   `src/config/persona.json`. Keys: `cloneUserId` (quoted), `baseDescription`, and an optional `name`

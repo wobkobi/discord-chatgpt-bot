@@ -171,6 +171,66 @@ export function guildEmoteNames(guild: Guild): string[] {
 }
 
 /**
+ * List the guild's own sticker names, sorted for a cacheable roster like
+ * {@link guildEmoteNames}. Stickers the guild cannot use right now (lost boost slots) are
+ * left out, since sending one fails.
+ * @param guild - The Discord guild.
+ * @returns Sticker names in code-point order.
+ */
+export function guildStickerNames(guild: Guild): string[] {
+  return guild.stickers.cache
+    .filter((s) => s.available !== false)
+    .map((s) => s.name)
+    .sort();
+}
+
+/**
+ * A sticker tag the model writes to send one of the guild's stickers. The name stops at `]`
+ * or a line break so a stray `[STICKER:` cannot swallow the rest of the reply.
+ */
+const STICKER_TAG_RE = /\[sticker:[ \t]*([^\]\n]*?)[ \t]*\]/gi;
+
+/** Result of {@link resolveStickerTag}. */
+export interface ResolvedSticker {
+  /** Reply text with every sticker tag removed. */
+  text: string;
+  /** The sticker to send, when a tag named one of the guild's stickers. */
+  sticker?: { id: string; name: string };
+}
+
+/**
+ * Pull `[STICKER: name]` tags out of a reply and resolve the first one that names a usable
+ * sticker on this guild (case-insensitive). Every tag is stripped either way: an unknown
+ * name is invented, and a second sticker cannot be sent since Discord allows one per message.
+ * Without a guild (DMs) the tags are only stripped.
+ * @param text - Reply text from the model.
+ * @param guild - Guild the reply goes to, or null in a DM.
+ * @returns The cleaned text and the sticker to send, if any.
+ */
+export function resolveStickerTag(text: string, guild: Guild | null): ResolvedSticker {
+  let sticker: ResolvedSticker["sticker"];
+  let found = false;
+  const cleaned = text.replace(STICKER_TAG_RE, (_tag, rawName: string) => {
+    found = true;
+    if (!sticker && guild) {
+      const wanted = rawName.toLowerCase();
+      const match = guild.stickers.cache.find(
+        (s) => s.available !== false && s.name.toLowerCase() === wanted,
+      );
+      if (match) sticker = { id: match.id, name: match.name };
+    }
+    return "";
+  });
+  if (!found) return { text };
+  // A tag on its own line leaves an empty line behind; collapse the gap it opened
+  const tidied = cleaned
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return sticker ? { text: tidied, sticker } : { text: tidied };
+}
+
+/**
  * Construct a standardised ChatMessage object from a Discord Message.
  * @param message - The original Discord message.
  * @param role - Sender role in the conversation ('user' or 'assistant').

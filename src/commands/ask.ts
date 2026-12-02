@@ -12,7 +12,12 @@ import {
 import { generateReply } from "@/services/replyService";
 import { updateUserMemory } from "@/store/userMemory";
 import type { ChatMessage } from "@/types/index";
-import { apiSafeName, guildEmoteNames, replaceEmojiShortcodes } from "@/utils/discordHelpers";
+import {
+  apiSafeName,
+  guildEmoteNames,
+  replaceEmojiShortcodes,
+  resolveStickerTag,
+} from "@/utils/discordHelpers";
 import { sendChunked } from "@/utils/discordSend";
 import logger from "@/utils/logger";
 import {
@@ -122,8 +127,12 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
       },
     );
     const files = mathBuffers.map((buf, idx) => ({ attachment: buf, name: `maths-${idx}.png` }));
-    const resolved = interaction.guild ? replaceEmojiShortcodes(text, interaction.guild) : text;
-    const output = resolved || text;
+    // Ephemeral replies cannot carry stickers, so no roster is sent and any tag is stripped
+    const { text: untagged } = resolveStickerTag(text, null);
+    const resolved = interaction.guild
+      ? replaceEmojiShortcodes(untagged, interaction.guild)
+      : untagged;
+    const output = resolved || untagged;
     // editReply fills the deferred reply; anything past Discord's limits follows as more
     // ephemeral messages
     const sent = await sendChunked(

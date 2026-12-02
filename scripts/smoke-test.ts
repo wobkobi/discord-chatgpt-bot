@@ -42,14 +42,19 @@ import {
 import { migrateUserMemoryFiles } from "@/store/userMemory";
 import type { ChatMessage } from "@/types/chat";
 import type { GeneralMemoryEntry } from "@/types/memory";
-import { applyDiscordMarkdownFormatting, replaceEmojiShortcodes } from "@/utils/discordHelpers";
+import {
+  applyDiscordMarkdownFormatting,
+  guildStickerNames,
+  replaceEmojiShortcodes,
+  resolveStickerTag,
+} from "@/utils/discordHelpers";
 import { planPayloads, sendChunked, splitMessage } from "@/utils/discordSend";
 import { decrypt, encrypt, loadData, saveData } from "@/utils/fileUtils";
 import { hasUnresolvedGif, slugToQuery, stripGifReferences } from "@/utils/gifResolver";
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
-import { Guild, Message, SlashCommandBuilder } from "discord.js";
+import { Collection, Guild, Message, SlashCommandBuilder } from "discord.js";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "fs";
 import type OpenAI from "openai";
 import { tmpdir } from "os";
@@ -581,6 +586,103 @@ async function checkMemoryMigration(): Promise<void> {
   }
 }
 
+/**
+ * Verify the sticker roster and {@link resolveStickerTag} against a fake guild: names are
+ * listed sorted without unavailable ones, a tag resolves case-insensitively and is stripped,
+ * an invented or unavailable name is stripped without a sticker, and only one is sent.
+ */
+function checkStickers(): void {
+  const stickers = new Collection<string, { id: string; name: string; available: boolean | null }>([
+    ["2", { id: "2", name: "wave", available: true }],
+    ["1", { id: "1", name: "Bonk", available: null }],
+    ["3", { id: "3", name: "locked", available: false }],
+  ]);
+  const guild = { stickers: { cache: stickers } } as unknown as Guild;
+
+  const names = guildStickerNames(guild);
+  check(
+    "sticker",
+    "the roster is sorted and skips unavailable stickers",
+    names.join(",") === "Bonk,wave",
+  );
+
+  const hit = resolveStickerTag("get bonked\n\n[STICKER: bonk]", guild);
+  check(
+    "sticker",
+    "a tag resolves case-insensitively and leaves clean text",
+    hit.sticker?.id === "1" && hit.text === "get bonked",
+  );
+
+  const two = resolveStickerTag("hi [sticker: wave] [STICKER: Bonk]", guild);
+  check(
+    "sticker",
+    "only the first valid sticker is sent",
+    two.sticker?.id === "2" && two.text === "hi",
+  );
+
+  const invented = resolveStickerTag("lol\n[STICKER: nope]\n[STICKER: locked]", guild);
+  check(
+    "sticker",
+    "invented and unavailable stickers are stripped without sending",
+    !invented.sticker && invented.text === "lol",
+  );
+
+  const dm = resolveStickerTag("hey [STICKER: wave]", null);
+  check("sticker", "a DM strips the tag and sends nothing", !dm.sticker && dm.text === "hey");
+
+  const untouched = "line one  \n\n\n\nline two  ";
+  check(
+    "sticker",
+    "text without a tag passes through unchanged",
+    resolveStickerTag(untouched, guild).text === untouched,
+  );
+}
+
+/**
+ * Verify stickers on the way out: the sticker rides on the last payload, a sticker-only reply
+ * still sends, and a rejected sticker is dropped while the text still goes out.
+ */
+async function checkStickerSend(): Promise<void> {
+  const long = Array.from({ length: 300 }, (_, i) => `line ${i}`).join("\n");
+  const plan = planPayloads(long, [], "s1");
+  check(
+    "sticker",
+    "the sticker goes on the last message only",
+    plan.length > 1 &&
+      plan.at(-1)?.stickers?.[0] === "s1" &&
+      plan.slice(0, -1).every((p) => !p.stickers),
+  );
+  const only = planPayloads("", [], "s1");
+  check(
+    "sticker",
+    "a sticker-only reply is one payload",
+    only.length === 1 && only[0]?.stickers?.[0] === "s1" && !only[0].content,
+  );
+
+  const seen: Array<{ content?: string; stickers?: string[] }> = [];
+  const rejectsStickers = (payload: {
+    content?: string;
+    stickers?: string[];
+  }): Promise<Message> => {
+    seen.push(payload);
+    return payload.stickers
+      ? Promise.reject(new Error("Invalid sticker"))
+      : Promise.resolve({ id: String(seen.length) } as Message);
+  };
+  const sent = await sendChunked("hello", [], rejectsStickers, rejectsStickers, "gone");
+  check(
+    "sticker",
+    "a rejected sticker is dropped and the text still sends",
+    sent.length === 1 && seen.length === 2 && seen[1]?.content === "hello" && !seen[1].stickers,
+  );
+  const lone = await sendChunked("", [], rejectsStickers, rejectsStickers, "gone");
+  check(
+    "sticker",
+    "a rejected sticker-only reply sends nothing and does not throw",
+    lone.length === 0,
+  );
+}
+
 /** Verify {@link replaceEmojiShortcodes} against a minimal fake guild. */
 function checkEmojiShortcodes(): void {
   const emoji = { name: "britishCat", toString: () => "<:britishCat:1>" };
@@ -1050,6 +1152,8 @@ void (async () => {
     await checkCorruptFiles();
     await checkMemoryMigration();
     checkEmojiShortcodes();
+    checkStickers();
+    await checkStickerSend();
     checkGifSlug();
     checkFailureClassification();
     checkBotMode();

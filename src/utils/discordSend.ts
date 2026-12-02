@@ -33,10 +33,12 @@ export interface OutgoingFile {
   name: string;
 }
 
-/** One message's worth of content and attachments. */
+/** One message's worth of content, attachments and stickers. */
 export interface SendPayload {
   content?: string;
   files?: OutgoingFile[];
+  /** IDs of stickers to send; Discord allows one per message. */
+  stickers?: string[];
 }
 
 /**
@@ -123,11 +125,17 @@ export function splitMessage(text: string, max = DISCORD_MESSAGE_LIMIT): string[
 /**
  * Pair text chunks with batches of at most {@link DISCORD_FILE_LIMIT} files. Chunk N carries
  * file batch N; any batches left over once the text runs out go as file-only payloads.
+ * A sticker rides on the last payload so it lands after the text, the way a person sends one.
  * @param text - Full reply text.
  * @param files - Files to attach.
- * @returns Payloads in send order; empty when there is no text and no files.
+ * @param stickerId - Sticker to send with the reply, if any.
+ * @returns Payloads in send order; empty when there is no text, no files and no sticker.
  */
-export function planPayloads(text: string, files: OutgoingFile[]): SendPayload[] {
+export function planPayloads(
+  text: string,
+  files: OutgoingFile[],
+  stickerId?: string,
+): SendPayload[] {
   const chunks = splitMessage(text);
   const batches: OutgoingFile[][] = [];
   for (let i = 0; i < files.length; i += DISCORD_FILE_LIMIT) {
@@ -140,7 +148,35 @@ export function planPayloads(text: string, files: OutgoingFile[]): SendPayload[]
     if (batches[i] !== undefined) payload.files = batches[i];
     payloads.push(payload);
   }
+  if (stickerId) {
+    const last = payloads.at(-1);
+    if (last) last.stickers = [stickerId];
+    else payloads.push({ stickers: [stickerId] });
+  }
   return payloads;
+}
+
+/**
+ * Send one payload, and if it carried a sticker and failed, try once more without it. A
+ * sticker can be deleted or lose its boost slot between the prompt and the send, and that
+ * should cost the sticker, not the reply. A sticker-only payload has nothing left to send.
+ * @param send - Sender for this payload.
+ * @param payload - Payload to send.
+ * @returns The sent message, or null when only a sticker was dropped.
+ * @throws The send error when the payload had no sticker, or the retry also failed.
+ */
+async function sendWithStickerFallback(
+  send: (payload: SendPayload) => Promise<Message>,
+  payload: SendPayload,
+): Promise<Message | null> {
+  if (!payload.stickers?.length) return send(payload);
+  try {
+    return await send(payload);
+  } catch (err) {
+    logger.warn("[discordSend] Sending with a sticker failed; retrying without it:", err);
+    if (!payload.content && !payload.files?.length) return null;
+    return send({ ...payload, stickers: undefined });
+  }
 }
 
 /**
@@ -155,6 +191,7 @@ export function planPayloads(text: string, files: OutgoingFile[]): SendPayload[]
  * @param files - Files to attach.
  * @param first - Sends the first payload (a reply, or an interaction's editReply).
  * @param rest - Sends each follow-up payload.
+ * @param stickerId - Sticker to send with the last message, if any.
  * @returns Every message sent, in order; empty when there was nothing to send, and short
  *   of the full plan when a follow-up failed.
  */
@@ -163,16 +200,19 @@ export async function sendChunked(
   files: OutgoingFile[],
   first: (payload: SendPayload) => Promise<Message>,
   rest: (payload: SendPayload) => Promise<Message>,
+  stickerId?: string,
 ): Promise<Message[]> {
-  const payloads = planPayloads(text, files);
+  const payloads = planPayloads(text, files, stickerId);
   const sent: Message[] = [];
   for (const [i, payload] of payloads.entries()) {
     if (i === 0) {
-      sent.push(await first(payload));
+      const msg = await sendWithStickerFallback(first, payload);
+      if (msg) sent.push(msg);
       continue;
     }
     try {
-      sent.push(await rest(payload));
+      const msg = await sendWithStickerFallback(rest, payload);
+      if (msg) sent.push(msg);
     } catch (err) {
       logger.error(
         `[discordSend] Follow-up ${i + 1} of ${payloads.length} failed to send; the reply was cut short:`,
@@ -191,12 +231,14 @@ export async function sendChunked(
  * @param message - Message being answered.
  * @param text - Full reply text.
  * @param files - Files to attach.
+ * @param stickerId - Sticker to send with the last message, if any.
  * @returns Every message sent, in order; see {@link sendChunked} for partial failures.
  */
 export function replyChunked(
   message: Message,
   text: string,
   files: OutgoingFile[],
+  stickerId?: string,
 ): Promise<Message[]> {
   const channel = message.channel;
   return sendChunked(
@@ -204,5 +246,6 @@ export function replyChunked(
     files,
     (payload) => message.reply(payload),
     (payload) => (channel.isSendable() ? channel.send(payload) : message.reply(payload)),
+    stickerId,
   );
 }

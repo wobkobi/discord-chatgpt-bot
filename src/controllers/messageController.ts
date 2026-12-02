@@ -21,8 +21,10 @@ import {
   createChatMessage,
   displayNameOf,
   guildEmoteNames,
+  guildStickerNames,
   mentionNamesOf,
   replaceEmojiShortcodes,
+  resolveStickerTag,
 } from "@/utils/discordHelpers";
 import { replyChunked } from "@/utils/discordSend";
 import { loadConversations, saveConversations } from "@/utils/fileUtils";
@@ -453,6 +455,7 @@ async function replyInThread(
       blocks,
       genericUrls,
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
+      stickerNames: message.guild ? guildStickerNames(message.guild) : [],
       interject,
     },
   );
@@ -464,11 +467,15 @@ async function replyInThread(
   }
 
   const attachments = mathBuffers.map((buf, i) => ({ attachment: buf, name: `math-${i}.png` }));
-  const resolved = message.guild ? replaceEmojiShortcodes(text, message.guild) : text;
+  // A sticker tag is pulled out before emotes resolve, so its name is never read as text.
+  // An error notice carries no tag, so this is a no-op on a failed reply.
+  const { text: untagged, sticker } = resolveStickerTag(text, message.guild);
+  const resolved = message.guild ? replaceEmojiShortcodes(untagged, message.guild) : untagged;
   // A reply that was nothing but unresolvable emotes resolves to an empty string, which the
   // Discord API rejects; send the unresolved text rather than throwing away the whole reply.
-  const output = resolved || text;
-  const sent = await replyChunked(message, output, attachments);
+  // A sticker on its own is a whole reply, so empty text is kept when one is attached.
+  const output = resolved || (sticker ? "" : untagged);
+  const sent = await replyChunked(message, output, attachments, sticker?.id);
   const [first] = sent;
   if (!first) {
     logger.warn(`[messageController] Empty reply for message ${message.id}; nothing sent`);
@@ -485,9 +492,14 @@ async function replyInThread(
     convIds.set(part.id, threadId);
     if (part.id !== first.id) aliases.set(part.id, first.id);
   }
+  // The sticker is noted in the text so the model sees what it sent and does not repeat it
+  const recorded = sticker
+    ? `${output}
+[sticker: ${sticker.name}]`.trim()
+    : output;
   conversation.messages.set(first.id, {
     ...createChatMessage(first, "assistant", botName),
-    content: output,
+    content: recorded,
   });
   markDirty(contextKey);
 
@@ -513,7 +525,7 @@ async function replyInThread(
     role: "assistant",
     messageId: first.id,
     scope,
-    content: truncateForMemory(replaceGifUrls(output), MEMORY_REPLY_MAX_CHARS),
+    content: truncateForMemory(replaceGifUrls(recorded), MEMORY_REPLY_MAX_CHARS),
   });
 }
 

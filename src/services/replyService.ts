@@ -98,6 +98,9 @@ function shortenRequest(
  */
 const MAX_EMOTE_ROSTER = 200;
 
+/** Cap on sticker names listed in the prompt. A level 3 guild holds 60, so this only guards. */
+const MAX_STICKER_ROSTER = 60;
+
 /** Error codes OpenAI uses when the account cannot pay for the request. */
 const BILLING_ERROR_CODES = new Set([
   "insufficient_quota",
@@ -344,6 +347,8 @@ export interface ReplyOptions {
   genericUrls?: string[];
   /** Names of the custom emotes on the originating guild, sorted. */
   emoteNames?: string[];
+  /** Names of the originating guild's own stickers, sorted; empty where none can be sent. */
+  stickerNames?: string[];
   /** True when the bot chimes in unprompted rather than answering a mention or reply. */
   interject?: boolean;
 }
@@ -438,7 +443,13 @@ export async function generateReply(
   userId: string,
   options: ReplyOptions,
 ): Promise<GeneratedReply> {
-  const { blocks = [], genericUrls = [], emoteNames = [], channelHistory } = options;
+  const {
+    blocks = [],
+    genericUrls = [],
+    emoteNames = [],
+    stickerNames = [],
+    channelHistory,
+  } = options;
   if (!userMemory.has(userId)) {
     try {
       const loaded = await loadUserMemory(userId);
@@ -486,6 +497,17 @@ export async function generateReply(
         "Custom emotes on this server (write them as :name:):\n" +
         emoteNames.slice(0, MAX_EMOTE_ROSTER).join(", ") +
         "\nOnly these exist. Never invent a name or write a numeric ID; anything else is removed. Use at most one or two per reply.",
+    });
+  }
+
+  // Same reasoning as the emotes: names only, resolved by resolveStickerTag on the way out
+  if (stickerNames.length) {
+    messages.push({
+      role: "system",
+      content:
+        "Stickers on this server:\n" +
+        stickerNames.slice(0, MAX_STICKER_ROSTER).join(", ") +
+        "\nTo send one, write [STICKER: name] on its own line at the end; it is removed from the text and sent as the sticker. Only these exist. At most one per reply, and most replies should have none.",
     });
   }
 
