@@ -1,7 +1,6 @@
 // src/utils/gifResolver.ts
 // Resolves the bot's own GIF references to direct, verified GIF URLs via the Giphy API.
-// Tenor's API was discontinued, so Giphy is the only search backend; inbound tenor.com
-// links from users are handled separately in urlExtractor/extractGifs.ts.
+// Tenor's public API is shut down, so its links are only recognised here, to be replaced.
 
 import { getOptional } from "@/utils/env";
 import logger from "@/utils/logger";
