@@ -3,6 +3,7 @@
 // per-guild configurations, sets up message and interaction handlers, and manages
 // graceful shutdown.
 
+import { getBotMode } from "@/config/botMode";
 import { loadGuildConfigs } from "@/config/index";
 import { handleNewMessage, run } from "@/controllers/messageController";
 import { getOpenAIClient } from "@/services/openaiClient";
@@ -30,6 +31,9 @@ import { fileURLToPath, pathToFileURL } from "url";
 
 // Determine environment and command path
 const BOT_TOKEN = getRequired("BOT_TOKEN");
+
+// Resolved before login so an unknown BOT_MODE stops the bot here, not on the first message
+logger.info(`🎭 Bot mode: ${getBotMode()}`);
 const __filename = fileURLToPath(import.meta.url);
 const isRunningTS = __filename.endsWith(".ts");
 const buildCommandsPath = join(resolve(), "build", "commands");

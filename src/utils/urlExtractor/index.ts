@@ -1,6 +1,7 @@
 // src/utils/urlExtractor/index.ts
 // Parses and normalises Discord message contents into structured ChatGPT Blocks.
 
+import { getBotMode } from "@/config/botMode";
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import { getOptional } from "@/utils/env";
@@ -27,7 +28,7 @@ export async function extractInputs(
 ): Promise<{ blocks: Block[]; genericUrls: string[] }> {
   const giphyKey = getOptional("GIPHY_API_KEY");
   const klipyKey = getOptional("KLIPY_API_KEY");
-  const useFT = getOptional("USE_FINE_TUNED_MODEL") === "true";
+  const useFT = getBotMode() === "finetune";
   const ftVision = getOptional("FINE_TUNED_SUPPORTS_VISION") === "true";
   const allowInline = !useFT || ftVision;
 

@@ -10,7 +10,14 @@
 
 import "./smoke-env";
 
-import { getSystemPrompt, markdownGuide, validatePersona } from "@/services/characterService";
+import { resolveBotMode } from "@/config/botMode";
+import {
+  FINE_TUNE_SYSTEM_TEMPLATE,
+  getSystemPrompt,
+  markdownGuide,
+  normalisePersonaText,
+  validatePersona,
+} from "@/services/characterService";
 import {
   closeTruncatedReply,
   flattenForMemory,
@@ -25,7 +32,13 @@ import {
   snowflakeTime,
   truncateForMemory,
 } from "@/services/promptFormat";
-import { buildReplyChain, FORMULA_RE, KNOWN_FAILURES, toApiFailure } from "@/services/replyService";
+import {
+  buildReplyChain,
+  FORMULA_RE,
+  generateReply,
+  KNOWN_FAILURES,
+  toApiFailure,
+} from "@/services/replyService";
 import { migrateUserMemoryFiles } from "@/store/userMemory";
 import type { ChatMessage } from "@/types/chat";
 import type { GeneralMemoryEntry } from "@/types/memory";
@@ -38,6 +51,7 @@ import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
 import { Guild, Message, SlashCommandBuilder } from "discord.js";
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "fs";
+import type OpenAI from "openai";
 import { tmpdir } from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
@@ -147,7 +161,7 @@ function checkMarkdownGuide(): void {
       markdownGuide.includes("*italics*") &&
       !markdownGuide.includes("_italics_"),
   );
-  const system = getSystemPrompt("Botty");
+  const system = getSystemPrompt("Botty", "plain");
   check(
     "prompt",
     "static system message names the bot and embeds the guide, with no GIF section unkeyed",
@@ -649,19 +663,336 @@ function checkFailureClassification(): void {
 }
 
 /**
- * Verify {@link validatePersona} coerces an unquoted ID and a missing description with
- * USE_PERSONA off, and stays strict about the description with it on.
+ * Run {@link generateReply} against a fake OpenAI client that fails in a scripted way, and
+ * report what each request carried and what came back.
+ * @param failures - Outcomes for the first calls, in order: an entry with a `choice` field is
+ *   returned as that completion choice, an empty string as an empty "stop" completion, and
+ *   anything else is thrown as an API error with those fields. Later calls reply "hello".
+ * @returns The reply, the messages array of every request made, and every full request body.
+ */
+async function replyAfterFailures(failures: unknown[]): Promise<{
+  text: string;
+  failed: boolean;
+  requests: unknown[][];
+  bodies: Record<string, unknown>[];
+}> {
+  const requests: unknown[][] = [];
+  const bodies: Record<string, unknown>[] = [];
+  const fake = {
+    chat: {
+      completions: {
+        create: (body: { messages: unknown[] }) => {
+          requests.push(body.messages);
+          bodies.push(body);
+          const next = failures.shift();
+          if (typeof next === "object" && next !== null && "choice" in next) {
+            return Promise.resolve({ choices: [next.choice] });
+          }
+          if (next !== undefined && next !== "") {
+            return Promise.reject(Object.assign(new Error("fake failure"), next));
+          }
+          const content = next === "" ? "" : "hello";
+          return Promise.resolve({ choices: [{ message: { content }, finish_reason: "stop" }] });
+        },
+      },
+    },
+  } as unknown as OpenAI;
+  const thread = new Map<string, ChatMessage>();
+  // Seven turns, the last (the user's) being answered, so six are history a retry can cut
+  for (let i = 1; i <= 7; i++) {
+    const role = i % 2 ? "user" : "assistant";
+    thread.set(String(i), {
+      id: String(i),
+      role,
+      name: role === "user" ? "alice" : "Bot",
+      content: `turn ${i}`,
+      replyToId: i > 1 ? String(i - 1) : undefined,
+    });
+  }
+  const { text, failed } = await generateReply(thread, "7", fake, "0", {
+    botName: "Bot",
+    scope: "g1",
+    blocks: [{ type: "image_url", image_url: { url: "https://cdn.discordapp.com/x.png" } }],
+  });
+  return { text, failed, requests, bodies };
+}
+
+/**
+ * Verify the recoveries {@link generateReply} tries before showing an error: an empty reply
+ * is asked again, a rejected image is dropped, a too-long context is cut, and an error with
+ * no recovery still fails after one request.
+ */
+async function checkReplyRecovery(): Promise<void> {
+  const hasImage = (messages: unknown[] | undefined): boolean =>
+    JSON.stringify(messages ?? []).includes('"image_url"');
+
+  const empty = await replyAfterFailures([""]);
+  check(
+    "openai",
+    "an empty completion is asked again before erroring",
+    !empty.failed && empty.text === "hello" && empty.requests.length === 2,
+  );
+
+  const refusal = await replyAfterFailures([
+    {
+      choice: {
+        message: { content: null, refusal: "I can't help with that." },
+        finish_reason: "stop",
+      },
+    },
+  ]);
+  check(
+    "openai",
+    "a refusal is sent as the reply, not retried",
+    !refusal.failed && refusal.text === "I can't help with that." && refusal.requests.length === 1,
+  );
+
+  const filtered = await replyAfterFailures([
+    { choice: { message: { content: "" }, finish_reason: "content_filter" } },
+  ]);
+  const policyText = KNOWN_FAILURES.find((f) => f.reason === "content policy")?.text;
+  check(
+    "openai",
+    "a filtered empty reply shows the content-policy notice without a retry",
+    filtered.failed && filtered.text === policyText && filtered.requests.length === 1,
+  );
+
+  const exhausted = await replyAfterFailures([
+    { choice: { message: { content: "" }, finish_reason: "length" } },
+  ]);
+  const [firstCap, retryCap] = exhausted.bodies.map((b) => b.max_completion_tokens as number);
+  check(
+    "openai",
+    "a reply that ran out of tokens is retried once with double the cap",
+    !exhausted.failed &&
+      exhausted.text === "hello" &&
+      exhausted.requests.length === 2 &&
+      !!firstCap &&
+      retryCap === firstCap * 2,
+  );
+
+  const cutTwice = await replyAfterFailures([
+    { choice: { message: { content: "part one" }, finish_reason: "length" } },
+    { choice: { message: { content: "part one, longer" }, finish_reason: "length" } },
+  ]);
+  check(
+    "openai",
+    "a reply cut off twice is sent as it stands, closed with an ellipsis",
+    !cutTwice.failed && cutTwice.text === "part one, longer…" && cutTwice.requests.length === 2,
+  );
+
+  const image = await replyAfterFailures([{ status: 400, code: "invalid_image_url" }]);
+  check(
+    "openai",
+    "a rejected image is retried without images",
+    !image.failed &&
+      image.requests.length === 2 &&
+      hasImage(image.requests[0]) &&
+      !hasImage(image.requests[1]),
+  );
+
+  const long = await replyAfterFailures([{ status: 400, code: "context_length_exceeded" }]);
+  const [before, after] = long.requests;
+  check(
+    "openai",
+    "a too-long context is retried with only the recent turns",
+    !long.failed &&
+      !!before &&
+      !!after &&
+      JSON.stringify(before).includes("turn 1") &&
+      !JSON.stringify(after).includes("turn 1") &&
+      !JSON.stringify(after).includes("turn 2") &&
+      JSON.stringify(after).includes("turn 3") &&
+      JSON.stringify(after).includes("turn 7"),
+  );
+
+  const key = await replyAfterFailures([{ status: 401, code: "invalid_api_key" }]);
+  check(
+    "openai",
+    "an error with no recovery fails after one request",
+    key.failed && key.requests.length === 1,
+  );
+}
+
+/**
+ * Verify the default model request: with OPENAI_MODEL unset in plain mode, gpt-6-luna is
+ * asked with reasoning off and no temperature, and a cut-off reply retries at low effort.
+ */
+async function checkDefaultModel(): Promise<void> {
+  const saved = { BOT_MODE: process.env.BOT_MODE, OPENAI_MODEL: process.env.OPENAI_MODEL };
+  delete process.env.BOT_MODE;
+  delete process.env.OPENAI_MODEL;
+  try {
+    const cut = await replyAfterFailures([
+      { choice: { message: { content: "" }, finish_reason: "length" } },
+    ]);
+    const [first, retry] = cut.bodies;
+    check(
+      "openai",
+      "the default model is gpt-6-luna with reasoning off and no temperature",
+      first?.model === "gpt-6-luna" &&
+        first.reasoning_effort === "none" &&
+        first.temperature === undefined,
+    );
+    check(
+      "openai",
+      "a cut-off gpt-6 reply retries at low reasoning effort",
+      !cut.failed && retry?.reasoning_effort === "low",
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
+ * Verify the fine-tuned path in {@link generateReply}: the fine-tuned model is requested with
+ * sampling settings, images are dropped when it has no vision, and a missing fine-tune falls
+ * back to the base model. The env is set only for the duration of the check.
+ */
+async function checkFineTunedModel(): Promise<void> {
+  const saved = {
+    BOT_MODE: process.env.BOT_MODE,
+    FINE_TUNE_NAME: process.env.FINE_TUNE_NAME,
+    FINE_TUNED_MODEL_NAME: process.env.FINE_TUNED_MODEL_NAME,
+    FINE_TUNED_SUPPORTS_VISION: process.env.FINE_TUNED_SUPPORTS_VISION,
+    OPENAI_MODEL: process.env.OPENAI_MODEL,
+  };
+  process.env.BOT_MODE = "finetune";
+  process.env.FINE_TUNE_NAME = "Lisa";
+  process.env.FINE_TUNED_MODEL_NAME = "ft:gpt-4.1-mini-2025-04-14:smoke::abc123";
+  delete process.env.FINE_TUNED_SUPPORTS_VISION;
+  process.env.OPENAI_MODEL = "gpt-4o";
+  try {
+    const plain = await replyAfterFailures([]);
+    const [body] = plain.bodies;
+    check(
+      "openai",
+      "a fine-tuned model is requested with temperature and without images",
+      !plain.failed &&
+        body?.model === "ft:gpt-4.1-mini-2025-04-14:smoke::abc123" &&
+        body.temperature === 0.8 &&
+        !JSON.stringify(body.messages).includes('"image_url"'),
+    );
+
+    const missing = await replyAfterFailures([{ status: 404, code: "model_not_found" }]);
+    check(
+      "openai",
+      "a missing fine-tuned model falls back to the base model",
+      !missing.failed && missing.bodies.length === 2 && missing.bodies[1]?.model === "gpt-4o",
+    );
+    const systemOf = (messages: unknown[] | undefined): string => {
+      const first = messages?.[0] as { content?: unknown } | undefined;
+      return typeof first?.content === "string" ? first.content : "";
+    };
+    const trainingLine = FINE_TUNE_SYSTEM_TEMPLATE.replace("{display_name}", "Lisa");
+    check(
+      "openai",
+      "the fallback request swaps the training-line prompt for the base model's",
+      systemOf(missing.requests[0]).startsWith(trainingLine) &&
+        systemOf(missing.requests[1]).startsWith("You are Bot,"),
+    );
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/**
+ * Verify {@link resolveBotMode} reads BOT_MODE case-insensitively, defaults to plain and
+ * rejects an unknown value. BOT_MODE is restored after each case.
+ */
+function checkBotMode(): void {
+  const saved = process.env.BOT_MODE;
+  const withMode = (value: string | undefined, fn: () => unknown): unknown => {
+    if (value === undefined) delete process.env.BOT_MODE;
+    else process.env.BOT_MODE = value;
+    try {
+      return fn();
+    } finally {
+      if (saved === undefined) delete process.env.BOT_MODE;
+      else process.env.BOT_MODE = saved;
+    }
+  };
+  check("mode", "BOT_MODE=persona is persona", withMode("persona", resolveBotMode) === "persona");
+  check(
+    "mode",
+    "BOT_MODE is case-insensitive",
+    withMode("FineTune", resolveBotMode) === "finetune",
+  );
+  check(
+    "mode",
+    "an unknown BOT_MODE throws",
+    withMode("fintune", () => throws(resolveBotMode)) === true,
+  );
+  check("mode", "unset BOT_MODE is plain", withMode(undefined, resolveBotMode) === "plain");
+}
+
+/**
+ * Verify the fine-tune static prompt opens with the exact training line, carries no persona
+ * or full markdown guide, and keeps the maths rule.
+ */
+function checkFineTunePrompt(): void {
+  const saved = process.env.FINE_TUNE_NAME;
+  process.env.FINE_TUNE_NAME = "Lisa";
+  try {
+    const system = getSystemPrompt("Botty", "finetune");
+    check(
+      "prompt",
+      "fine-tune prompt opens with the training line, without persona or the full guide",
+      system.startsWith("You are a chatbot that replies in the style of Lisa.\n") &&
+        !system.includes("<persona>") &&
+        !system.includes("**bold**") &&
+        system.includes("\\[ ... \\]"),
+    );
+  } finally {
+    if (saved === undefined) delete process.env.FINE_TUNE_NAME;
+    else process.env.FINE_TUNE_NAME = saved;
+  }
+}
+
+/** Verify {@link normalisePersonaText} strips markdown leftovers but leaves snake_case. */
+function checkPersonaText(): void {
+  const cleaned = normalisePersonaText('**You** said \\"hi\\" — ok  \n*again*');
+  check(
+    "persona",
+    "escaped quotes, emphasis, dashes and trailing spaces are cleaned and listed",
+    cleaned.text === 'You said "hi" - ok\nagain' &&
+      ["escaped quotes", "emphasis markers", "em/en dashes", "trailing spaces"].every((fix) =>
+        cleaned.fixes.includes(fix),
+      ),
+  );
+  const untouched = normalisePersonaText("snake_case_name and 2 * 3 * 4");
+  check(
+    "persona",
+    "single underscores and spaced asterisks are left alone",
+    untouched.text === "snake_case_name and 2 * 3 * 4" && untouched.fixes.length === 0,
+  );
+}
+
+/**
+ * Verify {@link validatePersona} coerces an unquoted ID and a missing description outside
+ * persona mode, and stays strict about the description in it.
  */
 function checkPersonaValidation(): void {
   const lenient = validatePersona({ cloneUserId: 123 }, "p.json", false);
   check(
     "persona",
-    "with USE_PERSONA off a numeric cloneUserId is stringified and a missing description is empty",
+    "outside persona mode a numeric cloneUserId is stringified and a missing description is empty",
     lenient.cloneUserId === "123" && lenient.baseDescription === "",
   );
   check(
     "persona",
-    "with USE_PERSONA on a missing description still throws",
+    "the optional name is kept when it is a string",
+    validatePersona({ name: " Lisa " }, "p.json", false).name === "Lisa",
+  );
+  check(
+    "persona",
+    "in persona mode a missing description still throws",
     throws(() => validatePersona({}, "p.json", true)),
   );
   check(
@@ -721,8 +1052,14 @@ void (async () => {
     checkEmojiShortcodes();
     checkGifSlug();
     checkFailureClassification();
+    checkBotMode();
+    checkFineTunePrompt();
+    checkPersonaText();
     checkPersonaValidation();
     checkReplyChain();
+    await checkReplyRecovery();
+    await checkDefaultModel();
+    await checkFineTunedModel();
 
     const failed = results.filter((r) => !r.pass).length;
     if (failed === 0) {

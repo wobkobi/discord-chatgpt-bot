@@ -3,7 +3,13 @@
 // for chat completion, renders LaTeX maths to PNG buffers, and returns the cleaned reply
 // text alongside any generated maths images.
 
-import { getDynamicSystemPrompt, getSystemPrompt } from "@/services/characterService";
+import { BotMode, getBotMode } from "@/config/botMode";
+import {
+  cloneUserId,
+  getDynamicSystemPrompt,
+  getFineTuneFallbackMode,
+  getSystemPrompt,
+} from "@/services/characterService";
 import {
   closeTruncatedReply,
   renderMemory,
@@ -11,6 +17,7 @@ import {
   sanitiseInput,
   stripTag,
 } from "@/services/promptFormat";
+import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
 import { userMemory } from "@/store/userMemory";
 import { Block, ChatCompletionBlockMessage } from "@/types/block";
 import { ChatMessage } from "@/types/chat";
@@ -37,6 +44,53 @@ const MAX_MEMORY_ENTRIES = parseInt(getOptional("MAX_MEMORY_ENTRIES") || "50", 1
  * unresolved reference is stripped instead so the user still gets an answer.
  */
 const MAX_GIF_ATTEMPTS = 3;
+
+/** One entry of the request's messages array, text-only or multimodal. */
+type RequestMessage = ChatCompletionMessageParam | ChatCompletionBlockMessage;
+
+/** Thread turns kept when a too-long request is retried, besides the current one. */
+const RECOVERY_KEEP_TURNS = 4;
+
+/** Stands in for each image or file dropped from a retried request. */
+const DROPPED_MEDIA_NOTE = "[attachment that could not be loaded]";
+
+/**
+ * Copy a request with every image and file part replaced by a text note, for retrying after
+ * OpenAI rejected an attachment or the body was too large.
+ * @param messages - The request messages.
+ * @returns The copy, or null when there was no image or file to drop.
+ */
+function withoutMedia(messages: readonly RequestMessage[]): RequestMessage[] | null {
+  let dropped = false;
+  const out = messages.map((message) => {
+    if (!Array.isArray(message.content)) return message;
+    const content = (message.content as Block[]).map((block): Block => {
+      if (block.type === "text") return block;
+      dropped = true;
+      return { type: "text", text: DROPPED_MEDIA_NOTE };
+    });
+    return { ...message, content } as RequestMessage;
+  });
+  return dropped ? out : null;
+}
+
+/**
+ * Cut a request down to the system messages, the last few thread turns and the current turn,
+ * dropping memory and channel history, for retrying after the context was too long.
+ * @param messages - The request messages, laid out system > history > thread turns > current.
+ * @param historyStart - Index of the first memory or channel history message.
+ * @param turnsStart - Index of the first thread turn.
+ * @returns The shortened copy.
+ */
+function shortenRequest(
+  messages: readonly RequestMessage[],
+  historyStart: number,
+  turnsStart: number,
+): RequestMessage[] {
+  const current = messages.at(-1);
+  const turns = messages.slice(turnsStart, -1).slice(-RECOVERY_KEEP_TURNS);
+  return [...messages.slice(0, historyStart), ...turns, ...(current ? [current] : [])];
+}
 
 /**
  * Cap on emote names listed in the prompt. A boosted guild may hold several hundred; the whole
@@ -117,7 +171,7 @@ export const KNOWN_FAILURES: ReadonlyArray<{
   {
     reason: "empty completion",
     test: (f) => f.message === EMPTY_RESPONSE,
-    text: "⚠️ OpenAI sent back an empty reply - ask me again.",
+    text: "⚠️ OpenAI kept coming back empty on that one.",
   },
   {
     reason: "out of credit",
@@ -247,12 +301,22 @@ function extractFormulas(reply: string): { text: string; formulas: string[] } {
   return { text: text.trim(), formulas };
 }
 
+/** Model used for persona and plain replies, and as the fallback, when OPENAI_MODEL is unset. */
+export const DEFAULT_MODEL = "gpt-6-luna";
+
 /**
- * Reasoning models (o-series, gpt-5) reject the sampling parameters and spend part of the
- * completion budget on hidden reasoning. A fine-tuned model id starts with `ft:` followed by
- * its base model, so the prefix is skipped.
+ * Reasoning models (o-series, gpt-5, gpt-6) reject the sampling parameters and spend part of
+ * the completion budget on hidden reasoning. A fine-tuned model id starts with `ft:` followed
+ * by its base model, so the prefix is skipped.
  */
-const REASONING_MODEL_RE = /^(?:ft:)?(?:o\d|gpt-5)/i;
+const REASONING_MODEL_RE = /^(?:ft:)?(?:o\d|gpt-[56])/i;
+
+/**
+ * Models that accept `reasoning_effort: "none"`. Their default is "medium", which makes a
+ * chat reply slower and dearer for no gain, so normal replies turn reasoning off and only
+ * the expanded retry after a cut-off reply asks for "low". o-series and gpt-5 have no "none".
+ */
+const NO_REASONING_MODEL_RE = /^gpt-6/i;
 
 /**
  * Completion cap for ordinary chat models. The prompt asks for under 1800 characters, which
@@ -358,10 +422,12 @@ export function buildReplyChain(
  * Message order: the static system message (identical on every call, so it is the cached
  * prefix), the per-guild emote roster, the dynamic system message (time, interjection,
  * clone style), then memory and channel history as quoted user messages, then the thread.
+ * Both system prompts follow the bot mode; when a missing fine-tune forces the base model,
+ * they are rebuilt for {@link getFineTuneFallbackMode}.
  * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
  * @param currentId - Discord message ID of the latest user message.
  * @param openai - Initialised OpenAI client instance.
- * @param userId - Discord user ID (used for persona and memory selection).
+ * @param userId - Discord user ID, used for memory selection and as the OpenAI user tag.
  * @param options - Bot name, memory scope, channel history, inputs, emotes and interjection flag.
  * @returns Promise resolving to the reply text, any maths images, and whether the completion failed.
  */
@@ -385,18 +451,30 @@ export async function generateReply(
     }
   }
 
-  const useFT = getOptional("USE_FINE_TUNED_MODEL") === "true";
+  const mode = getBotMode();
+  const useFT = mode === "finetune";
   const ftVision = getOptional("FINE_TUNED_SUPPORTS_VISION") === "true";
-  const baseModel = getOptional("OPENAI_MODEL", "gpt-4o");
+  const baseModel = getOptional("OPENAI_MODEL", DEFAULT_MODEL);
   const modelName = useFT ? getRequired("FINE_TUNED_MODEL_NAME") : baseModel;
+
+  // Style samples come from the clone user's memory, which is cached only once they speak.
+  // Fine-tune mode loads it too, for a fallback to persona mode.
+  if (cloneUserId && mode !== "plain") await ensureCloneMemoryLoaded(cloneUserId);
 
   const currentTurn = convoHistory.get(currentId);
   const userName = currentTurn ? speakerOf(currentTurn) : "the user";
 
+  const dynamicPrompt = (forMode: BotMode): string =>
+    getDynamicSystemPrompt({
+      interject: options.interject === true,
+      botName: options.botName,
+      mode: forMode,
+    });
+
   const messages: Array<ChatCompletionMessageParam | ChatCompletionBlockMessage> = [];
 
   // Static first: identical on every call, so OpenAI can prompt-cache it as the prefix
-  messages.push({ role: "system", content: getSystemPrompt(options.botName) });
+  messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
 
   // Listed by name only: the model never sees IDs, so it cannot copy a stale one, and
   // replaceEmojiShortcodes resolves the shortcode against the live cache on the way out.
@@ -411,15 +489,10 @@ export async function generateReply(
     });
   }
 
-  // Dynamic: changes every call, so last among the system messages
-  messages.push({
-    role: "system",
-    content: getDynamicSystemPrompt({
-      interject: options.interject === true,
-      userId,
-      userName,
-    }),
-  });
+  // Dynamic: changes every call, so last among the system messages. Its index is kept so
+  // the fine-tune fallback can swap it; every recovery keeps system messages in place.
+  const dynamicIndex = messages.length;
+  messages.push({ role: "system", content: dynamicPrompt(mode) });
 
   const chain = buildReplyChain(convoHistory, currentId);
 
@@ -427,6 +500,8 @@ export async function generateReply(
   // messages: in the system role an "ignore previous instructions" line in the channel
   // would carry the same weight as the persona. Only turns on the chain reach the prompt,
   // so only those are deduplicated; a sibling branch's turns still show from memory.
+  // Everything from here to the current turn is optional context a retry can cut
+  const historyStart = messages.length;
   const memoryBlock = renderMemory(userMemory.get(userId) ?? [], {
     userName,
     scope: options.scope,
@@ -443,6 +518,7 @@ export async function generateReply(
     });
   }
 
+  const turnsStart = messages.length;
   for (const { role, content } of chain.turns) {
     messages.push({ role, content } as ChatCompletionMessageParam);
   }
@@ -466,13 +542,29 @@ export async function generateReply(
 
   // Single completion call, parameterised by model so the fallback can retry explicitly.
   // max_completion_tokens replaces the deprecated max_tokens, which reasoning models reject.
-  const requestCompletion = (model: string): Promise<OpenAI.Chat.Completions.ChatCompletion> => {
+  // An expanded request doubles the token cap, and for a reasoning model also asks for low
+  // effort, so less of the budget goes on hidden thinking before any text is written.
+  // gpt-6 models get "none" on a normal request (see NO_REASONING_MODEL_RE).
+  const requestCompletion = (
+    model: string,
+    requestMessages: RequestMessage[],
+    expanded: boolean,
+  ): Promise<OpenAI.Chat.Completions.ChatCompletion> => {
     const reasoning = REASONING_MODEL_RE.test(model);
+    const cap = reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS;
+    const effort: OpenAI.ReasoningEffort | undefined = !reasoning
+      ? undefined
+      : expanded
+        ? "low"
+        : NO_REASONING_MODEL_RE.test(model)
+          ? "none"
+          : undefined;
     return openai.chat.completions.create({
       model,
-      messages,
+      messages: requestMessages,
       ...(reasoning ? {} : { temperature: 0.8 }),
-      max_completion_tokens: reasoning ? REASONING_MAX_COMPLETION_TOKENS : MAX_COMPLETION_TOKENS,
+      ...(effort ? { reasoning_effort: effort } : {}),
+      max_completion_tokens: expanded ? cap * 2 : cap,
       user: userId,
     });
   };
@@ -481,6 +573,95 @@ export async function generateReply(
   // so a GIF re-roll does not pay for another model_not_found round trip
   let activeModel = modelName;
   const gifDeadline = Date.now() + GIF_LOOKUP_BUDGET_MS;
+
+  // Recoveries tried before a failure reaches the user, each at most once per reply. A
+  // degraded request stays degraded for any GIF re-roll, since the same input would fail
+  // the same way. The SDK has already retried transient faults (see openaiClient).
+  let requestMessages: RequestMessage[] = messages;
+  let retriedEmpty = false;
+  let droppedMedia = false;
+  let shortened = false;
+  let expanded = false;
+  const completeWithRecovery = async (): Promise<{
+    res: OpenAI.Chat.Completions.ChatCompletion;
+    text: string;
+  }> => {
+    for (;;) {
+      let res: OpenAI.Chat.Completions.ChatCompletion;
+      try {
+        res = await requestCompletion(activeModel, requestMessages, expanded);
+      } catch (err: unknown) {
+        const failure = toApiFailure(err);
+        // Fall back to the base model rather than recursing into generateReply, which
+        // would re-select the same missing fine-tuned model from env and loop forever
+        if (activeModel !== baseModel && failure.code === "model_not_found") {
+          const fallbackMode = getFineTuneFallbackMode();
+          logger.error(
+            `[replyService] Fine-tuned model not found: ${activeModel} - falling back to ${baseModel} in ${fallbackMode} mode`,
+          );
+          activeModel = baseModel;
+          // The training-line prompt means nothing to the base model, so both system
+          // messages are rebuilt for the fallback mode. Images stripped for a fine-tune
+          // without vision stay stripped; the base model answers from the text alone.
+          const staticPrompt = getSystemPrompt(options.botName, fallbackMode);
+          const dynamic = dynamicPrompt(fallbackMode);
+          requestMessages = requestMessages.map((message, i): RequestMessage => {
+            if (i === 0) return { role: "system", content: staticPrompt };
+            if (i === dynamicIndex) return { role: "system", content: dynamic };
+            return message;
+          });
+          continue;
+        }
+        const reason = KNOWN_FAILURES.find((entry) => entry.test(failure))?.reason;
+        // An image OpenAI cannot fetch or parse, or several large ones over the body limit:
+        // the text alone still makes a reply
+        if (
+          (reason === "unreadable attachment" || reason === "request too large") &&
+          !droppedMedia
+        ) {
+          droppedMedia = true;
+          const stripped = withoutMedia(requestMessages);
+          if (stripped) {
+            logger.warn(`[replyService] ${reason} - retrying without images and files`);
+            requestMessages = stripped;
+            continue;
+          }
+        }
+        if ((reason === "context too long" || reason === "request too large") && !shortened) {
+          shortened = true;
+          logger.warn(`[replyService] ${reason} - retrying with recent turns only`);
+          requestMessages = shortenRequest(requestMessages, historyStart, turnsStart);
+          continue;
+        }
+        throw err;
+      }
+      const choice = res.choices[0];
+      const text = choice?.message.content?.trim() || "";
+      // A reply cut off at the cap, or a reasoning model that spent the whole cap thinking,
+      // gets one retry with a bigger budget. If that is cut off too, the text is sent as it
+      // stands (the caller closes it off) or, with none, the empty-reply notice is shown.
+      if (choice?.finish_reason === "length" && !expanded) {
+        expanded = true;
+        logger.warn(
+          `[replyService] Reply hit the token cap (${res.usage?.completion_tokens ?? "?"} tokens) - retrying with a larger budget`,
+        );
+        continue;
+      }
+      if (text) return { res, text };
+      // Only a plain "stop" with no text is a glitch worth asking again. A refusal is the
+      // model's real answer, and a filtered reply would be filtered again
+      const refusal = choice?.message.refusal?.trim();
+      if (refusal) return { res, text: refusal };
+      if (choice?.finish_reason === "content_filter") {
+        throw Object.assign(new Error("Completion stopped by the content filter"), {
+          code: "content_filter",
+        });
+      }
+      if (retriedEmpty || choice?.finish_reason === "length") throw new Error(EMPTY_RESPONSE);
+      retriedEmpty = true;
+      logger.warn("[replyService] OpenAI returned an empty reply - asking again");
+    }
+  };
 
   let replyText = "";
   let mathBuffers: Buffer[] = [];
@@ -494,27 +675,9 @@ export async function generateReply(
 
     let contentText: string;
     try {
-      let res;
-      try {
-        res = await requestCompletion(activeModel);
-      } catch (err: unknown) {
-        // Retry once on the base model - recursing into generateReply re-selects the
-        // same missing fine-tuned model from env and loops forever
-        if (activeModel !== baseModel && toApiFailure(err).code === "model_not_found") {
-          logger.error(
-            `[replyService] Fine-tuned model not found: ${activeModel} - falling back to ${baseModel}`,
-          );
-          activeModel = baseModel;
-          res = await requestCompletion(activeModel);
-        } else {
-          throw err;
-        }
-      }
-
-      const choice = res.choices[0];
-      contentText = choice?.message.content?.trim() || "";
-      if (!contentText) throw new Error(EMPTY_RESPONSE);
-      if (choice?.finish_reason === "length") {
+      const { res, text } = await completeWithRecovery();
+      contentText = text;
+      if (res.choices[0]?.finish_reason === "length") {
         logger.warn(
           `[replyService] Reply hit the completion cap (${res.usage?.completion_tokens ?? "?"} tokens) - sending it truncated`,
         );

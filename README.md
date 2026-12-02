@@ -83,14 +83,27 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
 
 ## 🛠️ Configuration
 
-- **Persona vs Fine-tune**: Toggle with `USE_PERSONA` and `USE_FINE_TUNED_MODEL` in `.env`.
+- **Bot mode**: `BOT_MODE` picks exactly one of three modes (case-insensitive; unset means `plain`,
+  any other value stops the bot at startup):
+  - `finetune` - replies come from `FINE_TUNED_MODEL_NAME`. The system prompt opens with the line
+    the model was trained on, "You are a chatbot that replies in the style of {name}.", filled from
+    `FINE_TUNE_NAME` (set it to the display name used in training; the bot's own name is used with a
+    warning otherwise), followed by short input and formatting notes only. Images are dropped unless
+    `FINE_TUNED_SUPPORTS_VISION=true`. If the fine-tuned model no longer exists, the reply falls
+    back to `OPENAI_MODEL` in `persona` mode when the persona file has a `baseDescription`,
+    otherwise in `plain` mode.
+  - `persona` - `OPENAI_MODEL` (default `gpt-6-luna`) with the persona file's `baseDescription` and,
+    on every reply, recent messages from `cloneUserId` as style samples.
+  - `plain` - `OPENAI_MODEL` with neither.
 - **Memory**: Each exchange is saved per user (encrypted, capped at 4,000 characters) and shown to
   the model as dated notes, kept separate per server, DM and `/ask`. Threads reset after 10
   messages.
 - **Logging**: Daily-rotating logs in `logs/`, level set by `LOG_LEVEL`.
 - **Persona file**: Loaded from `PERSONA_FILE` if set, then `data/persona.json`, then
-  `src/config/persona.json`. The Discord formatting guide is built in; set
-  `USE_MARKDOWN_GUIDE=false` to leave it out of the prompt.
+  `src/config/persona.json`. Keys: `cloneUserId` (quoted), `baseDescription`, and an optional `name`
+  (the cloned user's display name for style samples). Markdown emphasis, escaped quotes and em
+  dashes in the description are cleaned at load with a warning. The Discord formatting guide is
+  built in; set `USE_MARKDOWN_GUIDE=false` to leave it out of the prompt.
 
 ---
 

@@ -19,6 +19,26 @@ export function initialiseCloneMemory(): void {
 }
 
 /**
+ * Fill the cache for one user from disk if it holds nothing for them yet. The cache is
+ * otherwise filled only when that user speaks, so without this the style samples would be
+ * missing until the clone user's first message since startup. Runs under the same lock as
+ * {@link updateCloneMemory} so a load cannot overwrite an entry appended meanwhile. A failed
+ * read is logged and left uncached, so the next call tries again.
+ * @param userId - Discord user ID whose clone memory to load.
+ * @returns Promise that resolves once the cache holds the user's entries or the read failed.
+ */
+export async function ensureCloneMemoryLoaded(userId: string): Promise<void> {
+  if (cloneMemory.has(userId)) return;
+  try {
+    await withKeyLock(`clone:${userId}`, async () => {
+      if (!cloneMemory.has(userId)) cloneMemory.set(userId, await loadCloneMemory(userId));
+    });
+  } catch (err) {
+    logger.error(`[cloneMemory] Failed to load memory for userId=${userId}:`, err);
+  }
+}
+
+/**
  * Appends a new memory entry for the clone persona, trims to the size cap, updates the cache, and persists to disk.
  * The whole load-append-save runs under a per-user lock: without it, two calls for an
  * uncached user both load the same file and the second save drops the first entry.

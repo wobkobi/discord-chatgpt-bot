@@ -457,6 +457,12 @@ async function replyInThread(
     },
   );
 
+  // Nobody asked for an interjection, so a failure notice would be an unprompted error
+  if (failed && interject) {
+    logger.warn(`[messageController] Interjection on ${message.id} failed; staying silent`);
+    return;
+  }
+
   const attachments = mathBuffers.map((buf, i) => ({ attachment: buf, name: `math-${i}.png` }));
   const resolved = message.guild ? replaceEmojiShortcodes(text, message.guild) : text;
   // A reply that was nothing but unresolvable emotes resolves to an empty string, which the

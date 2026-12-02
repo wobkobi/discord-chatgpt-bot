@@ -13,7 +13,15 @@
 process.env.DOTENV_CONFIG_PATH = "smoke-test.no-such-env";
 process.env.DOTENV_CONFIG_QUIET = "true";
 
-for (const key of ["BOT_TOKEN", "OWNER_ID", "OPENAI_API_KEY", "GIPHY_API_KEY", "KLIPY_API_KEY"]) {
+for (const key of [
+  "BOT_TOKEN",
+  "OWNER_ID",
+  "OPENAI_API_KEY",
+  "GIPHY_API_KEY",
+  "KLIPY_API_KEY",
+  "BOT_MODE",
+  "FINE_TUNE_NAME",
+]) {
   delete process.env[key];
 }
 process.env.ENCRYPTION_KEY = "smoke-test-key";
