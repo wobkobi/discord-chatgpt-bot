@@ -6,11 +6,7 @@ import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import { getOptional } from "@/utils/env";
 import { extractAttachments, extractStickers } from "@/utils/urlExtractor/extractDiscord";
-import {
-  extractGiphyGifs,
-  extractKlipyGifs,
-  extractTenorGifs,
-} from "@/utils/urlExtractor/extractGifs";
+import { extractGiphyGifs, extractKlipyGifs } from "@/utils/urlExtractor/extractGifs";
 import { extractInlineImages } from "@/utils/urlExtractor/extractInlineImages";
 import { extractSocialEmbeds } from "@/utils/urlExtractor/extractSocialEmbeds";
 import { IMAGE_EXT_RE } from "@/utils/urlExtractor/patterns";
@@ -39,7 +35,6 @@ export async function extractInputs(
   extractStickers(message, blocks, seenImages);
   await extractAttachments(message, blocks, seenImages);
   await extractInlineImages(message, blocks, seenImages, allowInline);
-  await extractTenorGifs(message, blocks, seenImages, skipEmbeds, allowInline);
   await extractGiphyGifs(message, blocks, seenImages, skipEmbeds, giphyKey, allowInline);
   await extractKlipyGifs(message, blocks, seenImages, skipEmbeds, klipyKey, allowInline);
   await extractSocialEmbeds(message, blocks, skipEmbeds);

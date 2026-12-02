@@ -1,87 +1,12 @@
 // src/utils/urlExtractor/extractGifs.ts
-// Fetches and embeds GIFs from Tenor, Giphy, and Klipy links into ChatGPT Blocks.
+// Fetches and embeds GIFs from Giphy and Klipy links into ChatGPT Blocks.
 
 import { Block } from "@/types/block";
 import { stripQuery } from "@/utils/discordHelpers";
 import logger from "@/utils/logger";
 import { IMAGE_EXT_RE } from "@/utils/urlExtractor/patterns";
-import { readBodyCapped, safeFetch } from "@/utils/urlExtractor/safeFetch";
 import { GiphyFetch } from "@giphy/js-fetch-api";
 import { Message } from "discord.js";
-
-/** Abort a Tenor page fetch that hangs rather than stalling the whole reply. */
-const TENOR_FETCH_TIMEOUT_MS = 5_000;
-
-/**
- * Bytes of a Tenor page read before giving up. og:image sits in the head, well inside
- * this, so the rest of a large page is never downloaded.
- */
-const TENOR_PAGE_MAX_BYTES = 1024 * 1024;
-
-/** Direct GIF asset on Tenor's CDN; the host is numbered (media1, media2, ...). */
-const TENOR_MEDIA_RE = /^https:\/\/media\d*\.tenor\.com\/\S+$/i;
-
-/** Tenor serves the direct GIF URL as og:image on every view page. */
-const OG_IMAGE_RE = /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i;
-
-/**
- * Resolves a tenor.com/view page to its direct GIF URL by reading the og:image meta tag.
- * Tenor's API was discontinued, but the public pages still carry the asset URL, and a
- * removed or invented GIF 404s here - which is what keeps dead links out of the prompt.
- * @param link - The tenor.com/view page URL.
- * @returns The direct media.tenor.com GIF URL, or null when the page is gone or unparseable.
- */
-async function resolveTenorPage(link: string): Promise<string | null> {
-  // The caller's regex pins the host to tenor.com, but redirects are not pinned, so the
-  // guarded fetch still applies
-  const res = await safeFetch(link, {
-    timeoutMs: TENOR_FETCH_TIMEOUT_MS,
-    headers: { "user-agent": "Mozilla/5.0", accept: "text/html" },
-  });
-  if (!res.ok) {
-    await res.body?.cancel();
-    logger.warn(`[extractGifs] Tenor page ${link} returned HTTP ${res.status}`);
-    return null;
-  }
-  const html = (await readBodyCapped(res, TENOR_PAGE_MAX_BYTES, true)).toString("utf8");
-  const url = OG_IMAGE_RE.exec(html)?.[1];
-  if (!url || !TENOR_MEDIA_RE.test(url)) {
-    logger.warn(`[extractGifs] No usable og:image on ${link}`);
-    return null;
-  }
-  return url;
-}
-
-/**
- * Fetches and embeds Tenor GIFs linked in a Discord message.
- * @param message - The Discord.js Message containing Tenor links.
- * @param blocks - Array to append image_url Blocks.
- * @param seen - Set of image URL keys already processed.
- * @param skip - Set of original links to skip in generic URLs.
- * @param allow - Whether embedding is permitted.
- */
-export async function extractTenorGifs(
-  message: Message,
-  blocks: Block[],
-  seen: Set<string>,
-  skip: Set<string>,
-  allow: boolean,
-): Promise<void> {
-  if (!allow) return;
-  const links = message.content.match(/https?:\/\/tenor\.com\/view\/\S+/gi) || [];
-  for (const link of links) {
-    skip.add(stripQuery(link));
-    try {
-      const url = await resolveTenorPage(link);
-      if (url) {
-        blocks.push({ type: "image_url", image_url: { url } });
-        seen.add(stripQuery(url));
-      }
-    } catch (err) {
-      logger.error(`[extractGifs] Tenor error for link ${link}`, err);
-    }
-  }
-}
 
 /** Klipy is the GIF library Discord now uses; its API takes the key as a path segment. */
 const KLIPY_BASE = "https://api.klipy.com/api/v1";

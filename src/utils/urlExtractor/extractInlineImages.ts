@@ -11,12 +11,11 @@ export { isPrivateAddress, isPrivateHost } from "@/utils/urlExtractor/safeFetch"
 
 /**
  * Hosts whose image URLs are passed to the model directly instead of being downloaded
- * and inlined. Tenor and Giphy shard across numbered CDN hosts (media1.tenor.com,
- * media2.giphy.com, ...), so the digits must be matched rather than a fixed hostname;
- * Klipy serves everything from a single static host.
+ * and inlined. Giphy shards across numbered CDN hosts (media1.giphy.com, media2...), so
+ * the digits must be matched rather than a fixed hostname; Klipy serves everything from a
+ * single static host.
  */
-const TRUSTED_IMAGE_HOST_RE =
-  /^(?:cdn\.discordapp\.com|static\.klipy\.com|media\d*\.(?:tenor|giphy)\.com)$/i;
+const TRUSTED_IMAGE_HOST_RE = /^(?:cdn\.discordapp\.com|static\.klipy\.com|media\d*\.giphy\.com)$/i;
 
 /** Largest untrusted image the bot will download and inline as base64. */
 const MAX_INLINE_IMAGE_BYTES = 8 * 1024 * 1024;
