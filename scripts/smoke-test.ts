@@ -57,8 +57,9 @@ import { hasUnresolvedGif, slugToQuery, stripGifReferences } from "@/utils/gifRe
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
+import { botVersion, findVersion, shortCommit } from "@/utils/version";
 import { Collection, Guild, Message, SlashCommandBuilder } from "discord.js";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import type OpenAI from "openai";
 import { tmpdir } from "os";
 import path from "path";
@@ -1153,6 +1154,27 @@ function checkBotMode(): void {
 }
 
 /**
+ * Verify the boot log's version helpers: the version is read from package.json even from a
+ * nested folder, and only a real commit hash is shortened.
+ */
+function checkVersion(): void {
+  const expected = (JSON.parse(readFileSync("package.json", "utf-8")) as { version: string })
+    .version;
+  check(
+    "version",
+    "the version is found by climbing to package.json",
+    botVersion() === expected && findVersion(path.resolve("src/utils")) === expected,
+  );
+  check(
+    "version",
+    "commit hashes shorten to 7 characters and junk is rejected",
+    shortCommit("4fe1f65b7ec9abc") === "4fe1f65" &&
+      shortCommit("not a sha") === undefined &&
+      shortCommit(undefined) === undefined,
+  );
+}
+
+/**
  * Verify the fine-tune static prompt opens with the exact training line and carries no
  * persona, length rule or formatting guide, which could only pull its short replies longer.
  */
@@ -1278,6 +1300,7 @@ void (async () => {
     checkFailureClassification();
     checkBotMode();
     checkFineTunePrompt();
+    checkVersion();
     checkPersonaText();
     checkPersonaValidation();
     checkReplyChain();
