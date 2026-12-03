@@ -13,6 +13,7 @@ import { isBotReady, markBotReady } from "@/utils/botState";
 import { getOptional, getRequired } from "@/utils/env";
 import logger from "@/utils/logger";
 import { CRASH_SHUTDOWN_TIMEOUT_MS, shutdown, SHUTDOWN_TIMEOUT_MS } from "@/utils/shutdown";
+import { botVersion, shortCommit } from "@/utils/version";
 import {
   ChatInputCommandInteraction,
   Client,
@@ -65,8 +66,8 @@ declare module "discord.js" {
 void (async () => {
   // The image bakes in GIT_SHA, so a restart that kept the old image can be told apart
   // from one that pulled a new build. Unset when running from a plain checkout.
-  const gitSha = getOptional("GIT_SHA");
-  logger.info(`🏷️ Build: ${gitSha ? gitSha.slice(0, 12) : "local (no GIT_SHA)"}`);
+  const commit = shortCommit(getOptional("GIT_SHA")) ?? "local (no GIT_SHA)";
+  logger.info(`🏷️ Version: v${botVersion()} (build ${commit})`);
 
   // Load per-guild configurations (cooldown + interjectionRate)
   try {
