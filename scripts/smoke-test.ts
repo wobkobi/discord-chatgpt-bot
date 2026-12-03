@@ -23,6 +23,7 @@ import {
   flattenForMemory,
   formatChannelHistoryLine,
   formatCurrentTime,
+  linkMentions,
   MEMORY_USER_MAX_CHARS,
   migrateMemoryEntries,
   parseLegacyEntry,
@@ -31,6 +32,7 @@ import {
   sanitiseInput,
   snowflakeTime,
   truncateForMemory,
+  userLabel,
 } from "@/services/promptFormat";
 import {
   buildReplyChain,
@@ -46,6 +48,7 @@ import {
   applyDiscordMarkdownFormatting,
   guildStickerNames,
   replaceEmojiShortcodes,
+  resolveReactTag,
   resolveStickerTag,
 } from "@/utils/discordHelpers";
 import { planPayloads, sendChunked, splitMessage } from "@/utils/discordSend";
@@ -302,6 +305,37 @@ function checkPromptText(): void {
     resolveMentions("hi <@1> <@!1> <@&2> <@3>", names).trim() === "hi @Alice @Alice @mods",
   );
   check("prompt", "emote tags render as :name:", sanitiseInput("gg <:pog:123>") === "gg :pog:");
+  check(
+    "prompt",
+    "a user named You cannot pass as the bot",
+    userLabel(" you ") === "You (user)" && userLabel("Young") === "Young",
+  );
+
+  const people = new Map([
+    ["10", ["vin diesel 🦑 💜ㄷᗝᑌ", "vinny"]],
+    ["11", ["is a 🌊unt"]],
+    ["12", ["Sam"]],
+    ["13", ["Sam Lee"]],
+  ]);
+  check(
+    "prompt",
+    "@names in a reply become mentions, shortened names included",
+    linkMentions("No @vin diesel 🦑 is a cunt home @is a 🌊unt home?", people) ===
+      "No <@10> is a cunt home <@11> home?" && linkMentions("@VINNY!", people) === "<@10>!",
+  );
+  check(
+    "prompt",
+    "longest name wins and partial words or emails are left alone",
+    linkMentions("@Sam Lee and @Sam", people) === "<@13> and <@12>" &&
+      linkMentions("@Samuel a@Sam @is", people) === "@Samuel a@Sam @is",
+  );
+  check(
+    "prompt",
+    "a URL, @everyone or a second mention of the same person is not linked",
+    linkMentions("tiktok.com/@sam", people) === "tiktok.com/@sam" &&
+      linkMentions("@everyone", new Map([["14", ["everyone"]]])) === "@everyone" &&
+      linkMentions("@Sam @Sam @sam", people) === "<@12> @Sam @sam",
+  );
 
   const now = Date.UTC(2026, 11, 2, 1, 7);
   const line = (timestamp: number, content: string, hasAttachment = false): string | null =>
@@ -635,6 +669,57 @@ function checkStickers(): void {
     "sticker",
     "text without a tag passes through unchanged",
     resolveStickerTag(untouched, guild).text === untouched,
+  );
+}
+
+/**
+ * Verify {@link resolveReactTag}: a guild emote resolves by name in any spelling, a standard
+ * emoji passes through, an invented emote or plain word is stripped without a reaction, and a
+ * reaction-only reply leaves empty text.
+ */
+function checkReactions(): void {
+  const pog = { name: "Pog", identifier: "Pog:99" };
+  const guild = { emojis: { cache: new Collection([["99", pog]]) } } as unknown as Guild;
+
+  const emote = resolveReactTag("nice one\n\n[REACT: :pog:]", guild);
+  check(
+    "react",
+    "a server emote resolves case-insensitively and leaves clean text",
+    emote.reaction?.id === "Pog:99" &&
+      emote.reaction.label === ":Pog:" &&
+      emote.text === "nice one",
+  );
+  check(
+    "react",
+    "bare names and full emote tags resolve too",
+    resolveReactTag("[react: pog]", guild).reaction?.id === "Pog:99" &&
+      resolveReactTag("[REACT: <:pog:1>]", guild).reaction?.id === "Pog:99",
+  );
+  const unicode = resolveReactTag("[REACT: 😂]", null);
+  check(
+    "react",
+    "a standard emoji reacts even in a DM, and a tag alone leaves no text",
+    unicode.reaction?.id === "😂" && unicode.text === "",
+  );
+  check(
+    "react",
+    "joined emoji sequences are kept whole",
+    resolveReactTag("[REACT: 🧑‍💻]", null).reaction?.id === "🧑‍💻",
+  );
+  const bad = resolveReactTag("lol [REACT: :nope:] [REACT: laughing out loud]", guild);
+  check("react", "invented emotes and words are stripped", !bad.reaction && bad.text === "lol");
+  const copied = resolveReactTag("same\n[reacted: :Pog:]", guild);
+  check(
+    "react",
+    "a copied [reacted: x] history note is acted on, not sent as text",
+    copied.reaction?.id === "Pog:99" && copied.text === "same",
+  );
+  const two = resolveReactTag("hi [REACT: nope] [REACT: 🔥] [REACT: 😂]", guild);
+  check("react", "the first usable reaction wins", two.reaction?.id === "🔥" && two.text === "hi");
+  check(
+    "react",
+    "a tag cut off by the token cap is stripped",
+    resolveReactTag("haha\n[REACT: 🔥", guild).text === "haha",
   );
 }
 
@@ -1068,8 +1153,8 @@ function checkBotMode(): void {
 }
 
 /**
- * Verify the fine-tune static prompt opens with the exact training line, carries no persona
- * or full markdown guide, and keeps the maths rule.
+ * Verify the fine-tune static prompt opens with the exact training line and carries no
+ * persona, length rule or formatting guide, which could only pull its short replies longer.
  */
 function checkFineTunePrompt(): void {
   const saved = process.env.FINE_TUNE_NAME;
@@ -1078,11 +1163,12 @@ function checkFineTunePrompt(): void {
     const system = getSystemPrompt("Botty", "finetune");
     check(
       "prompt",
-      "fine-tune prompt opens with the training line, without persona or the full guide",
+      "fine-tune prompt opens with the training line, without persona, length rule or guide",
       system.startsWith("You are a chatbot that replies in the style of Lisa.\n") &&
         !system.includes("<persona>") &&
+        !system.includes("Length:") &&
         !system.includes("**bold**") &&
-        system.includes("\\[ ... \\]"),
+        !system.includes("\\[ ... \\]"),
     );
   } finally {
     if (saved === undefined) delete process.env.FINE_TUNE_NAME;
@@ -1186,6 +1272,7 @@ void (async () => {
     await checkMemoryMigration();
     checkEmojiShortcodes();
     checkStickers();
+    checkReactions();
     await checkStickerSend();
     checkGifSlug();
     checkFailureClassification();

@@ -76,7 +76,8 @@ async function handleTwitter(link: string, blocks: Block[]): Promise<void> {
     const text = match?.[1]
       ? sanitizeHtml(match[1], { allowedTags: [], allowedAttributes: {} }).trim()
       : link;
-    blocks.push({ type: "text", text });
+    // Labelled so the tweet is not read as the speaker's own words
+    blocks.push({ type: "text", text: `[tweet] ${text}` });
   } catch (err) {
     logger.warn(`[handleTwitter] oEmbed failed for ${link}`, err);
   }
@@ -99,7 +100,7 @@ async function handleYouTube(link: string, blocks: Block[]): Promise<void> {
     if (data.thumbnail_url && IMAGE_EXT_RE.test(data.thumbnail_url)) {
       blocks.push({ type: "image_url", image_url: { url: data.thumbnail_url } });
     }
-    blocks.push({ type: "text", text: data.title?.trim() || link });
+    blocks.push({ type: "text", text: `[video title] ${data.title?.trim() || link}` });
   } catch (err) {
     logger.warn(`[handleYouTube] oEmbed failed for ${link}`, err);
   }

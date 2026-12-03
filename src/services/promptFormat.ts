@@ -190,6 +190,86 @@ export function resolveMentions(text: string, names: MentionNames): string {
 }
 
 /**
+ * A person's name as a speaker label. "You" marks the bot's own lines in memory and channel
+ * history, so someone whose display name is "You" would pass as the bot; they get
+ * "You (user)" instead.
+ * @param name - Display name.
+ * @returns The label to show the model.
+ */
+export function userLabel(name: string): string {
+  return /^\s*you\s*$/i.test(name) ? "You (user)" : name;
+}
+
+/** Shortest name prefix that may stand for a whole name; "@is" or "@a" alone are too vague. */
+const MIN_MENTION_PREFIX = 3;
+
+/**
+ * Turn "@Name" in a reply back into a real `<@id>` mention, the reverse of
+ * {@link resolveMentions}. The model sees people as "@Name" and writes them that way, which
+ * Discord shows as plain text.
+ *
+ * Each name also matches by its leading words, because the model drops decorations: it
+ * writes "@vin diesel 🦑" for "vin diesel 🦑 💜ㄷᗝᑌ". A shortened form under
+ * {@link MIN_MENTION_PREFIX} characters is ignored. A form that is someone's whole name goes
+ * to them even if it also starts a longer name ("@Sam" is Sam, not Sam Lee); any other form
+ * that fits two people is ambiguous and stays plain text.
+ * Longer forms are tried first, so "@Sam Lee" wins over "@Sam". A match must end at
+ * whitespace, punctuation or the end of the text, so "@Samuel" never links "Sam", and the
+ * "@" must start the text or follow whitespace or opening punctuation, so an email address
+ * or a URL such as tiktok.com/@sam is left alone. Matching ignores case. Names that read as
+ * "@everyone" or "@here" are never linked.
+ *
+ * Each person is linked once: later mentions of the same ID stay plain text, so a user
+ * cannot make the bot ping someone over and over in one reply. Pass the same `linked` set
+ * across calls to keep that rule over several pieces of one reply.
+ * @param text - Reply text, without code (callers skip code spans).
+ * @param people - Names each user ID can go by: display name, username and so on.
+ * @param linked - IDs already linked in this reply; updated in place.
+ * @returns The text with recognised names linked.
+ */
+export function linkMentions(
+  text: string,
+  people: ReadonlyMap<string, Iterable<string>>,
+  linked: Set<string> = new Set(),
+): string {
+  const whole = new Map<string, Set<string>>();
+  const shortened = new Map<string, Set<string>>();
+  const claim = (map: Map<string, Set<string>>, key: string, id: string): void => {
+    map.set(key, (map.get(key) ?? new Set()).add(id));
+  };
+  for (const [id, names] of people) {
+    for (const name of names) {
+      const words = name.trim().split(/\s+/).filter(Boolean);
+      for (let count = words.length; count >= 1; count--) {
+        const form = words.slice(0, count).join(" ");
+        if (count < words.length && [...form].length < MIN_MENTION_PREFIX) break;
+        claim(count === words.length ? whole : shortened, form.toLowerCase(), id);
+      }
+    }
+  }
+  const owners = new Map<string, string>();
+  for (const key of new Set([...whole.keys(), ...shortened.keys()])) {
+    const ids = whole.get(key) ?? shortened.get(key)!;
+    const [only] = ids;
+    if (ids.size === 1 && only && key !== "everyone" && key !== "here") owners.set(key, only);
+  }
+  const forms = [...owners.keys()];
+  if (!forms.length) return text;
+  forms.sort((a, b) => b.length - a.length);
+  const escaped = forms.map((f) => f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(
+    `(?<=^|[\\s(*_~>"'])@(${escaped.join("|")})(?=$|[\\s.,!?;:)\\]'"*_~])`,
+    "giu",
+  );
+  return text.replace(re, (match, form: string) => {
+    const id = owners.get(form.toLowerCase());
+    if (!id || linked.has(id)) return match;
+    linked.add(id);
+    return `<@${id}>`;
+  });
+}
+
+/**
  * Bring a stored memory entry to the current shape. Entries written before roles were
  * stored hold only `{timestamp, content}`, with the speaker encoded as a prefix:
  * "Name said: ..." for the user, "Replied: ..." for the bot, and "🔖 ..." for a thread

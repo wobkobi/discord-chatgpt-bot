@@ -3,11 +3,12 @@
 // for chat completion, renders LaTeX maths to PNG buffers, and returns the cleaned reply
 // text alongside any generated maths images.
 
-import { BotMode, getBotMode } from "@/config/botMode";
+import { getBotMode } from "@/config/botMode";
 import {
   cloneUserId,
   getDynamicSystemPrompt,
   getFineTuneFallbackMode,
+  getStyleSamples,
   getSystemPrompt,
 } from "@/services/characterService";
 import {
@@ -16,6 +17,7 @@ import {
   replaceGifUrls,
   sanitiseInput,
   stripTag,
+  userLabel,
 } from "@/services/promptFormat";
 import { ensureCloneMemoryLoaded } from "@/store/cloneMemory";
 import { userMemory } from "@/store/userMemory";
@@ -75,9 +77,11 @@ function withoutMedia(messages: readonly RequestMessage[]): RequestMessage[] | n
 }
 
 /**
- * Cut a request down to the system messages, the last few thread turns and the current turn,
- * dropping memory and channel history, for retrying after the context was too long.
- * @param messages - The request messages, laid out system > history > thread turns > current.
+ * Cut a request down to everything before the history (system messages and persona style
+ * samples), the last few thread turns and the current turn, dropping memory and channel
+ * history, for retrying after the context was too long.
+ * @param messages - The request messages, laid out system > style samples > history >
+ *   thread turns > current.
  * @param historyStart - Index of the first memory or channel history message.
  * @param turnsStart - Index of the first thread turn.
  * @returns The shortened copy.
@@ -97,6 +101,10 @@ function shortenRequest(
  * roster ships on every request, so the tail is dropped rather than paid for each time.
  */
 const MAX_EMOTE_ROSTER = 200;
+
+/** How the model reacts to the message it is answering, the way a person would. */
+const REACTION_PROMPT =
+  "To react to the latest message, write [REACT: x] on its own line at the end, where x is one emoji character (not a :shortcode:) or one :name: from this server's emote list. It is removed and added as a reaction. At most one per reply; most replies need none.";
 
 /** Cap on sticker names listed in the prompt. A level 3 guild holds 60, so this only guards. */
 const MAX_STICKER_ROSTER = 60;
@@ -352,6 +360,8 @@ export interface ReplyOptions {
   stickerNames?: string[];
   /** True when the bot chimes in unprompted rather than answering a mention or reply. */
   interject?: boolean;
+  /** True when the reply can react to the message, so the model is told about `[REACT: ...]`. */
+  reactions?: boolean;
 }
 
 /**
@@ -361,7 +371,7 @@ export interface ReplyOptions {
  * @returns The name shown before the turn's text.
  */
 function speakerOf(turn: ChatMessage): string {
-  return turn.displayName ?? turn.name;
+  return userLabel(turn.displayName ?? turn.name);
 }
 
 /** Result of {@link generateReply}. */
@@ -476,17 +486,13 @@ export async function generateReply(
   const currentTurn = convoHistory.get(currentId);
   const userName = currentTurn ? speakerOf(currentTurn) : "the user";
 
-  const dynamicPrompt = (forMode: BotMode): string =>
-    getDynamicSystemPrompt({
-      interject: options.interject === true,
-      botName: options.botName,
-      mode: forMode,
-    });
-
   const messages: Array<ChatCompletionMessageParam | ChatCompletionBlockMessage> = [];
 
   // Static first: identical on every call, so OpenAI can prompt-cache it as the prefix
   messages.push({ role: "system", content: getSystemPrompt(options.botName, mode) });
+
+  // Fixed text, so it extends the cacheable prefix; resolveReactTag acts on the tag
+  if (options.reactions) messages.push({ role: "system", content: REACTION_PROMPT });
 
   // Listed by name only: the model never sees IDs, so it cannot copy a stale one, and
   // replaceEmojiShortcodes resolves the shortcode against the live cache on the way out.
@@ -512,10 +518,11 @@ export async function generateReply(
     });
   }
 
-  // Dynamic: changes every call, so last among the system messages. Its index is kept so
-  // the fine-tune fallback can swap it; every recovery keeps system messages in place.
-  const dynamicIndex = messages.length;
-  messages.push({ role: "system", content: dynamicPrompt(mode) });
+  // Dynamic: changes every call, so last among the system messages
+  messages.push({
+    role: "system",
+    content: getDynamicSystemPrompt({ interject: options.interject === true }),
+  });
 
   const chain = buildReplyChain(convoHistory, currentId);
 
@@ -524,7 +531,17 @@ export async function generateReply(
   // would carry the same weight as the persona. Only turns on the chain reach the prompt,
   // so only those are deduplicated; a sibling branch's turns still show from memory.
   // Everything from here to the current turn is optional context a retry can cut
-  const historyStart = messages.length;
+  // Persona style samples are the clone user's raw messages, so they are quoted too. They
+  // sit before historyStart so a shortened retry keeps the voice and drops only history.
+  const styleSamples = (): RequestMessage | null => {
+    const block = getStyleSamples(options.botName);
+    return block ? { role: "user", content: block } : null;
+  };
+  if (mode === "persona") {
+    const samples = styleSamples();
+    if (samples) messages.push(samples);
+  }
+  let historyStart = messages.length;
   const memoryBlock = renderMemory(userMemory.get(userId) ?? [], {
     userName,
     scope: options.scope,
@@ -541,7 +558,7 @@ export async function generateReply(
     });
   }
 
-  const turnsStart = messages.length;
+  let turnsStart = messages.length;
   for (const { role, content } of chain.turns) {
     messages.push({ role, content } as ChatCompletionMessageParam);
   }
@@ -621,16 +638,20 @@ export async function generateReply(
             `[replyService] Fine-tuned model not found: ${activeModel} - falling back to ${baseModel} in ${fallbackMode} mode`,
           );
           activeModel = baseModel;
-          // The training-line prompt means nothing to the base model, so both system
-          // messages are rebuilt for the fallback mode. Images stripped for a fine-tune
-          // without vision stay stripped; the base model answers from the text alone.
+          // The training-line prompt means nothing to the base model, so the static system
+          // message is rebuilt for the fallback mode, and persona mode gains its style
+          // samples at the head of the history. Images stripped for a fine-tune without
+          // vision stay stripped; the base model answers from the text alone.
           const staticPrompt = getSystemPrompt(options.botName, fallbackMode);
-          const dynamic = dynamicPrompt(fallbackMode);
-          requestMessages = requestMessages.map((message, i): RequestMessage => {
-            if (i === 0) return { role: "system", content: staticPrompt };
-            if (i === dynamicIndex) return { role: "system", content: dynamic };
-            return message;
-          });
+          requestMessages = requestMessages.map((message, i): RequestMessage =>
+            i === 0 ? { role: "system", content: staticPrompt } : message,
+          );
+          const samples = fallbackMode === "persona" ? styleSamples() : null;
+          if (samples) {
+            requestMessages.splice(historyStart, 0, samples);
+            historyStart++;
+            turnsStart++;
+          }
           continue;
         }
         const reason = KNOWN_FAILURES.find((entry) => entry.test(failure))?.reason;

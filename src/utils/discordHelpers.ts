@@ -103,7 +103,7 @@ const CODE_SPAN_RE = /```[\s\S]*?(?:```|$)|``[^`]+?``|`[^`\n]+`/g;
  * @param transform - Rewrites one stretch of non-code text.
  * @returns The text with every non-code stretch transformed.
  */
-function mapOutsideCode(text: string, transform: (prose: string) => string): string {
+export function mapOutsideCode(text: string, transform: (prose: string) => string): string {
   let out = "";
   let last = 0;
   for (const match of text.matchAll(CODE_SPAN_RE)) {
@@ -228,6 +228,74 @@ export function resolveStickerTag(text: string, guild: Guild | null): ResolvedSt
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return sticker ? { text: tidied, sticker } : { text: tidied };
+}
+
+/**
+ * A reaction tag the model writes to react to the message it is answering. Like the sticker
+ * tag, the value stops at `]` or a line break. `[reacted: x]` matches too: that is how history
+ * notes a reaction, and a model copying the note would otherwise send it as visible text.
+ */
+const REACT_TAG_RE = /\[react(?:ed)?:[ \t]*([^\]\n]*?)[ \t]*\]/gi;
+
+/** A reaction tag cut off at the end of a reply that hit the token cap, missing its `]`. */
+const CUT_REACT_TAG_RE = /\[react(?:ed)?:[^\]\n]*$/i;
+
+/** Result of {@link resolveReactTag}. */
+export interface ResolvedReaction {
+  /** Reply text with every reaction tag removed. */
+  text: string;
+  /** The reaction to add: `id` is what `message.react` takes, `label` how it reads in text. */
+  reaction?: { id: string; label: string };
+}
+
+/**
+ * Work out what a reaction tag names. A custom emote (as `:name:`, a bare name or a full
+ * `<:name:id>` tag) must exist on the guild and is matched by name, ignoring case. Anything
+ * else must be a single standard emoji: it starts with a pictograph, has no spaces and is at
+ * most 8 code points, which covers skin tones and joined sequences such as 🧑‍💻. Discord
+ * rejects anything that is not a real emoji, and the caller treats that as a failed react.
+ * @param raw - Text inside the tag.
+ * @param guild - Guild whose emotes may be used, or null in a DM.
+ * @returns The reaction, or null when the tag names nothing usable.
+ */
+function reactionFor(raw: string, guild: Guild | null): ResolvedReaction["reaction"] | null {
+  const name = /^<a?:(\w+):\d+>$/.exec(raw)?.[1] ?? /^:?(\w+):?$/.exec(raw)?.[1];
+  if (name) {
+    const lower = name.toLowerCase();
+    const emoji = guild?.emojis.cache.find((e) => e.name?.toLowerCase() === lower);
+    return emoji?.name ? { id: emoji.identifier, label: `:${emoji.name}:` } : null;
+  }
+  if (/^\p{Extended_Pictographic}/u.test(raw) && !/\s/.test(raw) && [...raw].length <= 8) {
+    return { id: raw, label: raw };
+  }
+  return null;
+}
+
+/**
+ * Pull `[REACT: emoji]` tags out of a reply and resolve the first usable one; see
+ * {@link reactionFor} for what counts. Every tag is stripped either way, so one naming an
+ * emote that does not exist never shows up as text, and so is a tag cut off at the end.
+ * @param text - Reply text from the model.
+ * @param guild - Guild the reply goes to, or null in a DM.
+ * @returns The cleaned text and the reaction to add, if any.
+ */
+export function resolveReactTag(text: string, guild: Guild | null): ResolvedReaction {
+  let reaction: ResolvedReaction["reaction"];
+  let found = CUT_REACT_TAG_RE.test(text.trimEnd());
+  const cleaned = text
+    .trimEnd()
+    .replace(CUT_REACT_TAG_RE, "")
+    .replace(REACT_TAG_RE, (_tag, raw: string) => {
+      found = true;
+      reaction ??= reactionFor(raw, guild) ?? undefined;
+      return "";
+    });
+  if (!found) return { text };
+  const tidied = cleaned
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return reaction ? { text: tidied, reaction } : { text: tidied };
 }
 
 /**
