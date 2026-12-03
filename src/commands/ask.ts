@@ -16,6 +16,7 @@ import {
   apiSafeName,
   guildEmoteNames,
   replaceEmojiShortcodes,
+  resolveReactTag,
   resolveStickerTag,
 } from "@/utils/discordHelpers";
 import { sendChunked } from "@/utils/discordSend";
@@ -127,8 +128,9 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
       },
     );
     const files = mathBuffers.map((buf, idx) => ({ attachment: buf, name: `maths-${idx}.png` }));
-    // Ephemeral replies cannot carry stickers, so no roster is sent and any tag is stripped
-    const { text: untagged } = resolveStickerTag(text, null);
+    // Ephemeral replies cannot carry stickers or react, so neither is offered and any stray
+    // tag is stripped
+    const { text: untagged } = resolveReactTag(resolveStickerTag(text, null).text, null);
     const resolved = interaction.guild
       ? replaceEmojiShortcodes(untagged, interaction.guild)
       : untagged;

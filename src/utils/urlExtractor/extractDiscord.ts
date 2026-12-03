@@ -108,7 +108,8 @@ export async function extractAttachments(
         let txt = await res.text();
         if (txt.length > 8000) txt = txt.slice(0, 8000) + "... [truncated]";
         const ext = name.split(".").pop() ?? "txt";
-        blocks.push({ type: "text", text: `\`\`\`${ext}\n${txt}\n\`\`\`` });
+        // Labelled so the file reads as an attachment, not as the speaker's own words
+        blocks.push({ type: "text", text: `[file: ${name}]\n\`\`\`${ext}\n${txt}\n\`\`\`` });
         seen.add(key);
       } catch (err) {
         logger.warn(`[extractDiscord] Failed to embed text ${url}:`, err);

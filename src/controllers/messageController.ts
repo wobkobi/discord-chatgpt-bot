@@ -8,9 +8,11 @@ import {
   MEMORY_USER_MAX_CHARS,
   formatChannelHistoryLine,
   joinChannelHistory,
+  linkMentions,
   replaceGifUrls,
   resolveMentions,
   truncateForMemory,
+  userLabel,
 } from "@/services/promptFormat";
 import { generateReply } from "@/services/replyService";
 import { updateCloneMemory } from "@/store/cloneMemory";
@@ -22,8 +24,10 @@ import {
   displayNameOf,
   guildEmoteNames,
   guildStickerNames,
+  mapOutsideCode,
   mentionNamesOf,
   replaceEmojiShortcodes,
+  resolveReactTag,
   resolveStickerTag,
 } from "@/utils/discordHelpers";
 import { replyChunked } from "@/utils/discordSend";
@@ -301,6 +305,53 @@ async function withThreadLock<T>(key: string, fn: () => Promise<T>): Promise<T> 
   }
 }
 
+/** How many of the channel's cached messages count as recent speakers the bot may ping. */
+const RECENT_SPEAKER_SCAN = 50;
+
+/**
+ * Everyone a reply could name, keyed by user ID, so {@link linkMentions} can turn "@Name"
+ * back into a real mention: the author being answered, anyone their message mentions,
+ * every speaker in the thread, and the authors of the channel's latest cached messages.
+ * The cache already holds what the bot has seen (channel history fetches land there too),
+ * so this costs no API call. Bots, the bot itself included, are left out.
+ * @param message - Message being answered.
+ * @param conversation - The thread the reply belongs to.
+ * @param botId - The bot's own user ID.
+ * @returns Names each user can go by.
+ */
+function mentionTargets(
+  message: Message,
+  conversation: ConversationContext,
+  botId: string,
+): Map<string, Set<string>> {
+  const people = new Map<string, Set<string>>();
+  const add = (id: string, ...names: (string | null | undefined)[]): void => {
+    if (id === botId || message.client.users.cache.get(id)?.bot) return;
+    const known = people.get(id) ?? new Set<string>();
+    for (const name of names) if (name) known.add(name);
+    people.set(id, known);
+  };
+  add(
+    message.author.id,
+    displayNameOf(message),
+    message.author.globalName,
+    message.author.username,
+  );
+  for (const [id, name] of mentionNamesOf(message).users) add(id, name);
+  for (const user of message.mentions.users.values()) add(user.id, user.username);
+  for (const turn of conversation.messages.values()) {
+    if (turn.userId) add(turn.userId, turn.displayName, turn.name);
+  }
+  const recent = [...message.channel.messages.cache.values()]
+    .filter((msg) => !msg.author.bot)
+    .sort((a, b) => b.createdTimestamp - a.createdTimestamp)
+    .slice(0, RECENT_SPEAKER_SCAN);
+  for (const msg of recent) {
+    add(msg.author.id, displayNameOf(msg), msg.author.globalName, msg.author.username);
+  }
+  return people;
+}
+
 const interjectionTimers = new Map<string, NodeJS.Timeout>();
 
 /** Tracks how many non-bot messages have occurred since the last bot message in each channel. */
@@ -414,7 +465,7 @@ async function replyInThread(
       for (const msg of newestFirst) {
         const line = formatChannelHistoryLine({
           timestamp: msg.createdTimestamp,
-          speaker: msg.author.id === client.user!.id ? "You" : displayNameOf(msg),
+          speaker: msg.author.id === client.user!.id ? "You" : userLabel(displayNameOf(msg)),
           content: resolveMentions(msg.content, mentionNamesOf(msg)),
           hasAttachment: msg.attachments.size > 0 || msg.stickers.size > 0,
           now,
@@ -457,6 +508,7 @@ async function replyInThread(
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
       stickerNames: message.guild ? guildStickerNames(message.guild) : [],
       interject,
+      reactions: true,
     },
   );
 
@@ -469,13 +521,52 @@ async function replyInThread(
   const attachments = mathBuffers.map((buf, i) => ({ attachment: buf, name: `math-${i}.png` }));
   // A sticker tag is pulled out before emotes resolve, so its name is never read as text.
   // An error notice carries no tag, so this is a no-op on a failed reply.
-  const { text: untagged, sticker } = resolveStickerTag(text, message.guild);
+  // The reaction tag comes out at the same point, so a :name: inside it is not resolved
+  // as an emote in the text.
+  const { text: stickerless, sticker } = resolveStickerTag(text, message.guild);
+  const { text: untagged, reaction } = resolveReactTag(stickerless, message.guild);
   const resolved = message.guild ? replaceEmojiShortcodes(untagged, message.guild) : untagged;
   // A reply that was nothing but unresolvable emotes resolves to an empty string, which the
   // Discord API rejects; send the unresolved text rather than throwing away the whole reply.
   // A sticker on its own is a whole reply, so empty text is kept when one is attached.
-  const output = resolved || (sticker ? "" : untagged);
-  const sent = await replyChunked(message, output, attachments, sticker?.id);
+  let output = resolved || (sticker ? "" : untagged);
+
+  // A failed react (missing permission, emote deleted, message gone) costs the reaction only
+  let reacted = false;
+  if (reaction) {
+    try {
+      await message.react(reaction.id);
+      reacted = true;
+    } catch (err) {
+      logger.warn(`[messageController] Could not react ${reaction.label} to ${message.id}:`, err);
+    }
+  }
+  // A reaction can be the whole reply, as a person might just react and say nothing. With
+  // no sent message there is no thread turn to key it on, so memory alone records it; the
+  // entry has no message ID, so the renderer always shows it and the model knows it reacted.
+  if (reaction && !output && !sticker) {
+    if (reacted) {
+      logger.info(`👍 Reacted ${reaction.label} to ${message.id} without a reply`);
+      await rememberExchange(message, userChat.displayName, promptContent, scope, {
+        timestamp: Date.now(),
+        content: `[reacted: ${reaction.label}]`,
+      });
+      return;
+    }
+    // Silence is fine for an interjection, but someone who addressed the bot gets an answer:
+    // the emoji goes out as text, as a person who could not react would send it
+    if (interject) return;
+    output = message.guild ? replaceEmojiShortcodes(reaction.label, message.guild) : reaction.label;
+  }
+
+  // Only the sent text carries <@id> tags; history and memory keep "@Name", since stored
+  // mention tags are stripped from the prompt and the model would lose who was named
+  const people = mentionTargets(message, conversation, client.user!.id);
+  // Code is left alone (an @Test annotation is not a person), and one set across the pieces
+  // keeps each person to one ping per reply
+  const linked = new Set<string>();
+  const linkedOutput = mapOutsideCode(output, (prose) => linkMentions(prose, people, linked));
+  const sent = await replyChunked(message, linkedOutput, attachments, sticker?.id);
   const [first] = sent;
   if (!first) {
     logger.warn(`[messageController] Empty reply for message ${message.id}; nothing sent`);
@@ -496,36 +587,66 @@ async function replyInThread(
   // Only when it actually went out: a rejected sticker is dropped on send, and noting it
   // anyway would keep a dead name in history for the model to pick again.
   const stickerSent = !!sticker && (sent.at(-1)?.stickers.size ?? 0) > 0;
-  const recorded = stickerSent ? `${output}\n[sticker: ${sticker.name}]`.trim() : output;
+  // A reaction is noted the same way, so the model knows it already reacted.
+  const notes = [
+    stickerSent ? `[sticker: ${sticker.name}]` : "",
+    reacted && reaction ? `[reacted: ${reaction.label}]` : "",
+  ].filter(Boolean);
+  const recorded = [output, ...notes].join("\n").trim();
   conversation.messages.set(first.id, {
     ...createChatMessage(first, "assistant", botName),
     content: recorded,
   });
   markDirty(contextKey);
 
-  // Record both halves of the exchange: storing only the reply leaves long-term memory
-  // with no record of anything the user actually said. The message IDs let the renderer
-  // skip turns still in the thread, and the scope keeps a DM fact out of guild replies.
+  // Store what was actually sent, not the raw completion: an emote the guild does not have is
+  // dropped on the way out, and recording the shortcode anyway would feed the invented name
+  // back through long-term memory and teach the model to keep using it. GIF URLs become
+  // "[GIF]" so the model never sees a CDN link it could copy.
+  await rememberExchange(message, userChat.displayName, promptContent, scope, {
+    timestamp: first.createdTimestamp,
+    messageId: first.id,
+    content: replaceGifUrls(recorded),
+  });
+}
+
+/**
+ * Record both halves of an exchange in the author's long-term memory: storing only the reply
+ * leaves memory with no record of anything the user actually said. The message IDs let the
+ * renderer skip turns still in the thread, and the scope keeps a DM fact out of guild replies.
+ * @param message - Message that was answered.
+ * @param displayName - Author's display name, labelling their half.
+ * @param promptContent - The author's text as the model saw it; skipped when empty.
+ * @param scope - Guild ID or "dm".
+ * @param reply - The bot's half: when it happened, the sent message's ID if any, and its text.
+ * @param reply.timestamp - When the reply was sent or the reaction added.
+ * @param reply.messageId - ID of the sent reply; absent for a reaction-only reply.
+ * @param reply.content - Reply text as recorded in history.
+ */
+async function rememberExchange(
+  message: Message,
+  displayName: string | undefined,
+  promptContent: string,
+  scope: string,
+  reply: { timestamp: number; messageId?: string; content: string },
+): Promise<void> {
+  const userId = message.author.id;
   if (promptContent) {
     await updateUserMemory(userId, {
       timestamp: message.createdTimestamp,
       role: "user",
-      name: userChat.displayName,
+      name: displayName,
       messageId: message.id,
       scope,
       content: truncateForMemory(promptContent, MEMORY_USER_MAX_CHARS),
     });
   }
-  // Store what was actually sent, not the raw completion: an emote the guild does not have is
-  // dropped on the way out, and recording the shortcode anyway would feed the invented name
-  // back through long-term memory and teach the model to keep using it. GIF URLs become
-  // "[GIF]" so the model never sees a CDN link it could copy.
   await updateUserMemory(userId, {
-    timestamp: first.createdTimestamp,
+    timestamp: reply.timestamp,
     role: "assistant",
-    messageId: first.id,
+    messageId: reply.messageId,
     scope,
-    content: truncateForMemory(replaceGifUrls(recorded), MEMORY_REPLY_MAX_CHARS),
+    content: truncateForMemory(reply.content, MEMORY_REPLY_MAX_CHARS),
   });
 }
 
