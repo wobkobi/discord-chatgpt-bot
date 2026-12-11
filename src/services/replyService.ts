@@ -5,14 +5,19 @@
 
 import { getBotMode } from "@/config/botMode";
 import {
+  cloneDisplayName,
   cloneUserId,
+  formatExampleBlock,
   getDynamicSystemPrompt,
   getFineTuneFallbackMode,
   getStyleSamples,
   getSystemPrompt,
+  personaExamplesFile,
 } from "@/services/characterService";
+import { pickExamples, requireExampleBank } from "@/services/exampleBank";
 import {
   closeTruncatedReply,
+  flattenForMemory,
   renderMemory,
   replaceGifUrls,
   sanitiseInput,
@@ -77,10 +82,10 @@ function withoutMedia(messages: readonly RequestMessage[]): RequestMessage[] | n
 }
 
 /**
- * Cut a request down to everything before the history (system messages and persona style
- * samples), the last few thread turns and the current turn, dropping memory and channel
- * history, for retrying after the context was too long.
- * @param messages - The request messages, laid out system > style samples > history >
+ * Cut a request down to everything before the history (system messages and the persona
+ * voice block of examples and style samples), the last few thread turns and the current
+ * turn, dropping memory and channel history, for retrying after the context was too long.
+ * @param messages - The request messages, laid out system > voice block > history >
  *   thread turns > current.
  * @param historyStart - Index of the first memory or channel history message.
  * @param turnsStart - Index of the first thread turn.
@@ -432,12 +437,43 @@ export function buildReplyChain(
   return { turns, ids };
 }
 
+/** Prior turns included in the example query, besides the current message. */
+const EXAMPLE_QUERY_TURNS = 3;
+
+/** Longest example query; the newest text is kept when it runs over. */
+const EXAMPLE_QUERY_MAX_CHARS = 1500;
+
+/**
+ * Text to embed when picking persona examples: the last few turns and the current message,
+ * one "Name: text" line each, the same shape as the stored exchanges so similar
+ * conversations land near each other. The bot's own turns carry the clone's name, as the
+ * clone's replies do in the bank.
+ * @param turns - Prior turns on the reply chain, oldest first.
+ * @param currentLine - The current message as "Name: text".
+ * @param cloneName - Label for the bot's own turns.
+ * @returns The query text, at most {@link EXAMPLE_QUERY_MAX_CHARS} characters.
+ */
+export function exampleQuery(
+  turns: ReplyChain["turns"],
+  currentLine: string,
+  cloneName: string,
+): string {
+  const lines = turns
+    .slice(-EXAMPLE_QUERY_TURNS)
+    .map((t) =>
+      flattenForMemory(t.role === "assistant" ? `${cloneName}: ${t.content}` : t.content),
+    );
+  lines.push(flattenForMemory(currentLine));
+  return lines.join("\n").slice(-EXAMPLE_QUERY_MAX_CHARS);
+}
+
 /**
  * Generate an AI reply given the conversation context and extracted inputs.
  *
  * Message order: the static system message (identical on every call, so it is the cached
- * prefix), the per-guild emote roster, the dynamic system message (time, interjection,
- * clone style), then memory and channel history as quoted user messages, then the thread.
+ * prefix), the per-guild emote roster, the dynamic system message (time, interjection),
+ * then in persona mode the retrieved examples and style samples, then memory and channel
+ * history as quoted user messages, then the thread.
  * Both system prompts follow the bot mode; when a missing fine-tune forces the base model,
  * they are rebuilt for {@link getFineTuneFallbackMode}.
  * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
@@ -530,17 +566,28 @@ export async function generateReply(
   // messages: in the system role an "ignore previous instructions" line in the channel
   // would carry the same weight as the persona. Only turns on the chain reach the prompt,
   // so only those are deduplicated; a sibling branch's turns still show from memory.
-  // Everything from here to the current turn is optional context a retry can cut
-  // Persona style samples are the clone user's raw messages, so they are quoted too. They
-  // sit before historyStart so a shortened retry keeps the voice and drops only history.
+  // Persona examples and style samples are other people's raw messages, so they are quoted
+  // too. They sit before historyStart so a shortened retry keeps the voice and drops only
+  // history. The fine-tune fallback adds the style samples alone, since a fine-tune bot has
+  // no example bank.
   const styleSamples = (): RequestMessage | null => {
     const block = getStyleSamples(options.botName);
     return block ? { role: "user", content: block } : null;
   };
+  // Current turn text, needed here for the example query and below for the turn itself
+  const currentText = currentTurn
+    ? sanitiseInput(applyDiscordMarkdownFormatting(currentTurn.content))
+    : "";
   if (mode === "persona") {
-    const samples = styleSamples();
-    if (samples) messages.push(samples);
+    // One quoted message for both, since both are voice references
+    const bank = requireExampleBank(personaExamplesFile);
+    const cloneName = cloneDisplayName(options.botName);
+    const query = exampleQuery(chain.turns, `${userName}: ${currentText}`, cloneName);
+    const examples = formatExampleBlock(await pickExamples(openai, bank, query), cloneName);
+    const voice = [examples, getStyleSamples(options.botName)].filter(Boolean).join("\n\n");
+    if (voice) messages.push({ role: "user", content: voice });
   }
+  // Everything from here to the current turn is optional context a retry can cut
   let historyStart = messages.length;
   const memoryBlock = renderMemory(userMemory.get(userId) ?? [], {
     userName,
@@ -566,9 +613,6 @@ export async function generateReply(
   // Current turn: multimodal for the base model, text-only for fine-tuned models which may
   // lack vision. The speaker label goes first even with no text, so an image-only message
   // is still attributed.
-  const currentText = currentTurn
-    ? sanitiseInput(applyDiscordMarkdownFormatting(currentTurn.content))
-    : "";
   const currentContent: Block[] = [
     { type: "text" as const, text: currentText ? `${userName}: ${currentText}` : `${userName}:` },
     ...(useFT && !ftVision ? blocks.filter((b) => b.type === "text") : blocks),
@@ -642,7 +686,8 @@ export async function generateReply(
           // message is rebuilt for the fallback mode, and persona mode gains its style
           // samples at the head of the history. Images stripped for a fine-tune without
           // vision stay stripped; the base model answers from the text alone.
-          const staticPrompt = getSystemPrompt(options.botName, fallbackMode);
+          // A fine-tune bot has no example bank, so the prompt must not promise <examples>
+          const staticPrompt = getSystemPrompt(options.botName, fallbackMode, undefined, false);
           requestMessages = requestMessages.map((message, i): RequestMessage =>
             i === 0 ? { role: "system", content: staticPrompt } : message,
           );

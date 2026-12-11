@@ -1,0 +1,268 @@
+// src/services/exampleBank.ts
+// The persona example bank: real exchanges by the cloned person with precomputed embeddings.
+// Each persona-mode reply embeds the recent conversation and sends the most similar exchanges
+// plus a few random ones, so the model sees how the person actually answers that kind of
+// message.
+
+import type { ExampleBankFile, ExampleExchange } from "@/types/exampleBank";
+import logger from "@/utils/logger";
+import { readFileSync } from "fs";
+import type OpenAI from "openai";
+
+/** A loaded bank, with every vector packed into one row-major matrix. */
+export interface ExampleBank {
+  file: string;
+  embeddingModel: string;
+  dimensions: number;
+  name: string;
+  examples: ExampleExchange[];
+  /** examples.length rows of `dimensions` unit-length floats. */
+  matrix: Float32Array;
+}
+
+/** How many examples a reply gets: the closest matches, then random picks for variety. */
+export interface ExampleCounts {
+  similar: number;
+  random: number;
+}
+
+export const DEFAULT_EXAMPLE_COUNTS: Readonly<ExampleCounts> = Object.freeze({
+  similar: 12,
+  random: 4,
+});
+
+/**
+ * Cap on the query embedding call. The SDK's own retries are off for it: a slow embedding
+ * should cost the reply its similar examples, not seconds of waiting.
+ */
+const QUERY_EMBED_TIMEOUT_MS = 3000;
+
+/**
+ * Scale a vector to unit length and pack it as base64 little-endian Float32, the on-disk form.
+ * Unit length lets similarity be a plain dot product.
+ * @param vec - Raw embedding.
+ * @returns The base64 string.
+ */
+export function encodeVector(vec: ArrayLike<number>): string {
+  const out = normalise(Float32Array.from(vec));
+  return Buffer.from(out.buffer, out.byteOffset, out.byteLength).toString("base64");
+}
+
+/**
+ * Scale a vector to unit length in place. A zero vector is left as is.
+ * @param vec - Vector to scale.
+ * @returns The same array.
+ */
+function normalise(vec: Float32Array): Float32Array {
+  let sum = 0;
+  for (const v of vec) sum += v * v;
+  const norm = Math.sqrt(sum);
+  if (norm > 0) for (let i = 0; i < vec.length; i++) vec[i] = vec[i]! / norm;
+  return vec;
+}
+
+/**
+ * Check the parsed file and pack its vectors. Every vector must decode to exactly
+ * `dimensions` floats, or similarity scores would read across row boundaries, and every
+ * reply and context line must be text, so a bad entry fails at startup rather than on the
+ * reply that happens to pick it.
+ * @param raw - Parsed JSON.
+ * @param file - Path named in errors.
+ * @returns The bank.
+ * @throws {Error} When the shape is wrong or a vector has the wrong length.
+ */
+export function parseExampleBank(raw: unknown, file: string): ExampleBank {
+  const data = raw as Partial<ExampleBankFile> | null;
+  if (
+    !data ||
+    data.version !== 1 ||
+    typeof data.embeddingModel !== "string" ||
+    !Number.isInteger(data.dimensions) ||
+    data.dimensions! <= 0 ||
+    !Array.isArray(data.examples) ||
+    data.examples.length === 0
+  ) {
+    throw new Error(
+      `Example bank ${file} is not a version 1 bank with examples; rebuild it with scripts/build-persona.ts`,
+    );
+  }
+  const dims = data.dimensions!;
+  const matrix = new Float32Array(data.examples.length * dims);
+  const examples: ExampleExchange[] = data.examples.map((ex, row) => {
+    const bytes = Buffer.from(ex.vec ?? "", "base64");
+    if (bytes.byteLength !== dims * 4) {
+      throw new Error(`Example bank ${file}: example ${row} has a vector of the wrong length`);
+    }
+    // Copied out byte by byte: a Buffer's offset into its pool need not be 4-byte aligned
+    for (let i = 0; i < dims; i++) matrix[row * dims + i] = bytes.readFloatLE(i * 4);
+    const context: unknown = ex.context ?? [];
+    const textLine = (line: unknown): boolean =>
+      typeof line === "object" &&
+      line !== null &&
+      typeof (line as { name?: unknown }).name === "string" &&
+      typeof (line as { text?: unknown }).text === "string";
+    if (
+      typeof ex.reply !== "string" ||
+      !ex.reply.trim() ||
+      !Array.isArray(context) ||
+      !context.every(textLine)
+    ) {
+      throw new Error(
+        `Example bank ${file}: example ${row} needs a reply and name/text context lines`,
+      );
+    }
+    return { context: context as ExampleExchange["context"], reply: ex.reply };
+  });
+  return {
+    file,
+    embeddingModel: data.embeddingModel,
+    dimensions: dims,
+    name: typeof data.name === "string" ? data.name : "",
+    examples,
+    matrix,
+  };
+}
+
+/**
+ * Read and parse a bank file.
+ * @param file - Absolute path.
+ * @returns The bank.
+ * @throws {Error} When the file is missing, unreadable or malformed; the message names the
+ *   builder, since a missing bank almost always means it was never built.
+ */
+export function loadExampleBank(file: string): ExampleBank {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf-8");
+  } catch (err) {
+    throw new Error(
+      `Persona mode needs an example bank at ${file}, but it could not be read. Build one with ` +
+        "`npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder>` " +
+        "and copy persona-examples.json beside persona.json.",
+      { cause: err },
+    );
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch (err) {
+    throw new Error(
+      `Example bank ${file} is not valid JSON; rebuild it with scripts/build-persona.ts`,
+      {
+        cause: err,
+      },
+    );
+  }
+  return parseExampleBank(raw, file);
+}
+
+let active: ExampleBank | null = null;
+
+/**
+ * The bank for this process, loaded on first call and cached.
+ * @param file - Path to load when nothing is cached yet.
+ * @returns The bank.
+ * @throws {Error} From {@link loadExampleBank}.
+ */
+export function requireExampleBank(file: string): ExampleBank {
+  if (!active) {
+    active = loadExampleBank(file);
+    logger.info(
+      `📚 Example bank loaded: ${active.examples.length} exchanges by ${active.name || "the clone"} from ${file}`,
+    );
+  }
+  return active;
+}
+
+/**
+ * Replace the cached bank, so the smoke test can run persona mode without a file.
+ * @param bank - Bank to use, or null to load from disk again on next use.
+ */
+export function setExampleBank(bank: ExampleBank | null): void {
+  active = bank;
+}
+
+/**
+ * Pick examples for one reply: the `similar` rows closest to the query, then `random` others,
+ * returned shuffled so the closest match does not always sit last, nearest the reply.
+ * With no usable query vector (embedding failed, or its length does not match the bank)
+ * every pick is random.
+ * @param bank - The bank.
+ * @param query - Unit-length query vector, or null when embedding failed.
+ * @param counts - How many of each kind.
+ * @param rng - Random source in [0, 1), swappable for tests.
+ * @returns The chosen exchanges.
+ */
+export function selectExamples(
+  bank: ExampleBank,
+  query: Float32Array | null,
+  counts: ExampleCounts = DEFAULT_EXAMPLE_COUNTS,
+  rng: () => number = Math.random,
+): ExampleExchange[] {
+  const n = bank.examples.length;
+  const chosen = new Set<number>();
+  const scoring = query !== null && query.length === bank.dimensions;
+  if (query && !scoring) {
+    logger.warn(
+      `[exampleBank] Query vector has ${query.length} dimensions, the bank ${bank.dimensions}; using random examples`,
+    );
+  }
+  if (query && scoring) {
+    const dims = bank.dimensions;
+    const scored: Array<{ row: number; score: number }> = [];
+    for (let row = 0; row < n; row++) {
+      let score = 0;
+      const base = row * dims;
+      for (let i = 0; i < dims; i++) score += bank.matrix[base + i]! * query[i]!;
+      scored.push({ row, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    for (const { row } of scored.slice(0, counts.similar)) chosen.add(row);
+  }
+  const want = Math.min(
+    n,
+    chosen.size + (scoring ? counts.random : counts.similar + counts.random),
+  );
+  // Partial Fisher-Yates over the rows not yet chosen: exact for any bank size
+  const rest = [...Array(n).keys()].filter((row) => !chosen.has(row));
+  for (let i = 0; chosen.size < want; i++) {
+    const j = i + Math.floor(rng() * (rest.length - i));
+    [rest[i], rest[j]] = [rest[j]!, rest[i]!];
+    chosen.add(rest[i]!);
+  }
+  const rows = [...chosen];
+  for (let i = rows.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [rows[i], rows[j]] = [rows[j]!, rows[i]!];
+  }
+  return rows.map((row) => bank.examples[row]!);
+}
+
+/**
+ * Embed the query and pick examples. Any embedding failure (timeout, outage, rate limit) falls
+ * back to random picks: a reply never fails because retrieval did.
+ * @param openai - Client for the embeddings call.
+ * @param bank - The bank; its model and dimensions are used for the query too.
+ * @param queryText - Recent conversation, flattened.
+ * @returns The chosen exchanges.
+ */
+export async function pickExamples(
+  openai: OpenAI,
+  bank: ExampleBank,
+  queryText: string,
+): Promise<ExampleExchange[]> {
+  let query: Float32Array | null = null;
+  if (queryText.trim()) {
+    try {
+      const res = await openai.embeddings.create(
+        { model: bank.embeddingModel, input: queryText, dimensions: bank.dimensions },
+        { timeout: QUERY_EMBED_TIMEOUT_MS, maxRetries: 0 },
+      );
+      const vec = res.data[0]?.embedding;
+      if (vec) query = normalise(Float32Array.from(vec));
+    } catch (err) {
+      logger.warn("[exampleBank] Query embedding failed; using random examples:", err);
+    }
+  }
+  return selectExamples(bank, query);
+}

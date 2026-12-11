@@ -2,8 +2,10 @@
 // Slash command to privately ask the AI assistant a question.
 
 import { trackReply } from "@/controllers/messageController";
+import { getStyleRules } from "@/services/characterService";
 import { getOpenAIClient } from "@/services/openaiClient";
 import {
+  applyStyleRules,
   MEMORY_REPLY_MAX_CHARS,
   MEMORY_USER_MAX_CHARS,
   replaceGifUrls,
@@ -134,7 +136,10 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
     const resolved = interaction.guild
       ? replaceEmojiShortcodes(untagged, interaction.guild)
       : untagged;
-    const output = resolved || untagged;
+    const unstyled = resolved || untagged;
+    const rules = getStyleRules();
+    // An error notice is the bot's voice, not the clone's, so it is never restyled
+    const output = rules && !failed ? applyStyleRules(unstyled, rules) : unstyled;
     // editReply fills the deferred reply; anything past Discord's limits follows as more
     // ephemeral messages
     const sent = await sendChunked(

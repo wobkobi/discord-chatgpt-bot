@@ -13,12 +13,23 @@ import "./smoke-env";
 import { resolveBotMode } from "@/config/botMode";
 import {
   FINE_TUNE_SYSTEM_TEMPLATE,
+  formatExampleBlock,
   getSystemPrompt,
   markdownGuide,
   normalisePersonaText,
   validatePersona,
 } from "@/services/characterService";
 import {
+  encodeVector,
+  type ExampleBank,
+  loadExampleBank,
+  parseExampleBank,
+  pickExamples,
+  selectExamples,
+  setExampleBank,
+} from "@/services/exampleBank";
+import {
+  applyStyleRules,
   closeTruncatedReply,
   flattenForMemory,
   formatChannelHistoryLine,
@@ -36,6 +47,7 @@ import {
 } from "@/services/promptFormat";
 import {
   buildReplyChain,
+  exampleQuery,
   FORMULA_RE,
   generateReply,
   KNOWN_FAILURES,
@@ -64,6 +76,12 @@ import type OpenAI from "openai";
 import { tmpdir } from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
+import {
+  buildExchanges,
+  collectExchanges,
+  type DceExport,
+  resolveTarget,
+} from "./lib/dceExchanges";
 
 /** Outcome of one assertion. */
 interface CheckResult {
@@ -881,6 +899,9 @@ async function replyAfterFailures(failures: unknown[]): Promise<{
   const requests: unknown[][] = [];
   const bodies: Record<string, unknown>[] = [];
   const fake = {
+    embeddings: {
+      create: () => Promise.resolve({ data: [{ index: 0, embedding: [1, 0, 0, 0] }] }),
+    },
     chat: {
       completions: {
         create: (body: { messages: unknown[] }) => {
@@ -1277,6 +1298,337 @@ function checkReplyChain(): void {
   check("chain", "a replyToId loop terminates", buildReplyChain(thread, "5").ids.length === 3);
 }
 
+/**
+ * Build a small in-memory example bank. Each reply is the axis its vector points along, so
+ * which examples a query picks is predictable.
+ * @returns The bank.
+ */
+function fixtureBank(): ExampleBank {
+  const unit = (i: number): number[] => [0, 1, 2, 3].map((d) => (d === i ? 1 : 0));
+  return parseExampleBank(
+    {
+      version: 1,
+      embeddingModel: "text-embedding-3-small",
+      dimensions: 4,
+      builtAt: "2026-12-11T00:00:00Z",
+      name: "Clone",
+      examples: ["zero", "one", "two", "three"].map((reply, i) => ({
+        context: [{ name: "Alice", text: `ask ${i}` }],
+        reply,
+        vec: encodeVector(unit(i)),
+      })),
+    },
+    "fixture.json",
+  );
+}
+
+/**
+ * Verify the DiscordChatExporter parser: bursts merge, a Discord reply is the context,
+ * preceding chat is used otherwise, link-only and bot-only messages are dropped, mentions and
+ * emotes are rewritten, and a name resolves to one ID.
+ */
+function checkExchangeBuilder(): void {
+  const at = (s: number): string => new Date(Date.UTC(2026, 0, 1, 0, 0, s)).toISOString();
+  const alice = { id: "1", name: "alice", nickname: "Alice" };
+  const bob = { id: "2", name: "bob" };
+  const bot = { id: "9", name: "somebot", isBot: true };
+  const channel: DceExport = {
+    messages: [
+      { id: "a", type: "Default", timestamp: at(0), content: "anyone up", author: bob },
+      { id: "b", type: "Default", timestamp: at(5), content: "beep", author: bot },
+      { id: "c", type: "Default", timestamp: at(10), content: "yeah", author: alice },
+      {
+        id: "d",
+        type: "Default",
+        timestamp: at(20),
+        content: "whats up <@2> <:pog:123>",
+        author: alice,
+        mentions: [{ id: "2", name: "bob" }],
+      },
+      { id: "e", type: "Default", timestamp: at(200), content: "look", author: bob },
+      {
+        id: "f",
+        type: "Reply",
+        timestamp: at(210),
+        content: "nah",
+        author: alice,
+        reference: { messageId: "a" },
+      },
+      { id: "g", type: "Default", timestamp: at(400), content: "https://x.y/z", author: alice },
+      {
+        id: "h",
+        type: "ChannelPinnedMessage",
+        timestamp: at(500),
+        content: "pinned",
+        author: alice,
+      },
+    ],
+  };
+  const exchanges = buildExchanges(channel, "1");
+  check(
+    "persona",
+    "a burst under a minute apart is one reply with mentions and emotes rewritten",
+    exchanges[0]?.reply === "yeah\nwhats up @bob :pog:",
+  );
+  check(
+    "persona",
+    "context is the chat just before a burst, bots included",
+    exchanges[0]?.context.map((l) => l.text).join("|") === "anyone up|beep",
+  );
+  check(
+    "persona",
+    "a Discord reply takes the replied-to message as its only context",
+    exchanges[1]?.reply === "nah" &&
+      exchanges[1].context.length === 1 &&
+      exchanges[1].context[0]?.text === "anyone up",
+  );
+  check("persona", "link-only and non-chat messages are dropped", exchanges.length === 2);
+  check(
+    "persona",
+    "a name resolves to the one ID that uses it, and its display name",
+    resolveTarget([channel], "ALICE").id === "1" && resolveTarget([channel], "1").name === "Alice",
+  );
+  check(
+    "persona",
+    "an unknown name throws",
+    throws(() => resolveTarget([channel], "carol")),
+  );
+  const dupes: DceExport = {
+    messages: [
+      ...channel.messages,
+      { id: "i", type: "Default", timestamp: at(900), content: "nah", author: alice },
+    ],
+  };
+  check(
+    "persona",
+    "duplicate replies keep only the newest, newest first",
+    collectExchanges([dupes], "1", 10).filter((e) => e.reply === "nah").length === 1 &&
+      collectExchanges([dupes], "1", 10)[0]?.reply === "nah",
+  );
+}
+
+/**
+ * Verify example selection: the nearest examples come back, a failed embedding still yields
+ * random picks, and a missing or malformed bank throws.
+ */
+async function checkExampleBank(): Promise<void> {
+  const bank = fixtureBank();
+  const near = selectExamples(bank, Float32Array.from([0, 0, 1, 0]), { similar: 1, random: 0 });
+  check("persona", "the closest example is picked", near.length === 1 && near[0]?.reply === "two");
+  const mixed = selectExamples(bank, Float32Array.from([1, 0, 0, 0]), { similar: 1, random: 2 });
+  check(
+    "persona",
+    "random picks are added without repeats",
+    mixed.length === 3 &&
+      new Set(mixed.map((e) => e.reply)).size === 3 &&
+      mixed.some((e) => e.reply === "zero"),
+  );
+  const broken = {
+    embeddings: { create: () => Promise.reject(new Error("down")) },
+  } as unknown as OpenAI;
+  const fallback = await pickExamples(broken, bank, "hi");
+  check("persona", "a failed query embedding falls back to random examples", fallback.length === 4);
+  check(
+    "persona",
+    "a missing bank file throws",
+    throws(() => loadExampleBank(path.join(tmpdir(), "no-such-bank.json"))),
+  );
+  check(
+    "persona",
+    "a vector of the wrong length throws",
+    throws(() =>
+      parseExampleBank(
+        {
+          version: 1,
+          embeddingModel: "m",
+          dimensions: 8,
+          examples: [{ context: [], reply: "x", vec: encodeVector([1, 0]) }],
+        },
+        "bad.json",
+      ),
+    ),
+  );
+  check(
+    "persona",
+    "a query of the wrong length still gets the full count, all random",
+    selectExamples(bank, Float32Array.from([1, 0]), { similar: 2, random: 1 }).length === 3,
+  );
+  check(
+    "persona",
+    "an example with no reply or a malformed context line throws at load",
+    throws(() =>
+      parseExampleBank(
+        {
+          version: 1,
+          embeddingModel: "m",
+          dimensions: 2,
+          examples: [{ context: [{ name: "a" }], reply: "x", vec: encodeVector([1, 0]) }],
+        },
+        "bad.json",
+      ),
+    ),
+  );
+  check(
+    "persona",
+    "a raw mention tag in an example reply cannot ping anyone",
+    (formatExampleBlock([{ context: [], reply: "hi <@123>" }], "Clone") ?? "").includes(
+      "Clone: hi @someone",
+    ),
+  );
+  const block = formatExampleBlock(near, "Clone") ?? "";
+  check(
+    "persona",
+    "the examples block quotes context then the clone's reply",
+    block.startsWith("<examples>") && block.includes("Alice: ask 2\nClone: two"),
+  );
+  check(
+    "persona",
+    "the example query keeps the last turns and the current message",
+    exampleQuery(
+      [
+        { role: "user", content: "Alice: one" },
+        { role: "assistant", content: "two" },
+      ],
+      "Alice: three",
+      "Bot",
+    ) === "Alice: one\nBot: two\nAlice: three",
+  );
+}
+
+/** Verify each style rule, and that URLs and Discord tokens survive lowercasing. */
+function checkStyleRules(): void {
+  check(
+    "persona",
+    "lowercase leaves URLs and emote tokens alone",
+    applyStyleRules("Look At https://X.com/AbC <:Pog:1>", { lowercase: true }) ===
+      "look at https://X.com/AbC <:Pog:1>",
+  );
+  check(
+    "persona",
+    "a single trailing full stop goes, an ellipsis stays",
+    applyStyleRules("ok.\nwait...\nfine. ", { stripTrailingPeriod: true }) === "ok\nwait...\nfine ",
+  );
+  check(
+    "persona",
+    "dashes become commas, or vanish at the start of a line",
+    applyStyleRules("so — yeah\n— nope", { stripDashes: true }) === "so, yeah\nnope",
+  );
+  check(
+    "persona",
+    "no rules leaves the text unchanged",
+    applyStyleRules("Hi.", undefined) === "Hi.",
+  );
+  const all = { lowercase: true, stripTrailingPeriod: true, stripDashes: true };
+  check(
+    "persona",
+    "code is untouched and its edges are not read as line ends",
+    applyStyleRules("Use e.g. `npm CI` Here.\n```\nKeep. — This\n```", all) ===
+      "use e.g. `npm CI` here\n```\nKeep. — This\n```",
+  );
+  check(
+    "persona",
+    "a dash between code spans becomes a comma, not nothing",
+    applyStyleRules("`a` — `b`", { stripDashes: true }) === "`a`, `b`",
+  );
+  check(
+    "persona",
+    "number ranges keep their en dash; a dash after punctuation or at a line end goes",
+    applyStyleRules("2020–2021\nok. — fine\nwait —", { stripDashes: true }) ===
+      "2020–2021\nok. fine\nwait",
+  );
+}
+
+/** Verify the persona-mode system prompt: examples rule, caricature section and its order. */
+function checkPersonaPrompt(): void {
+  const base = { cloneUserId: "", baseDescription: "desc", name: "Clone" };
+  const faithful = getSystemPrompt("Bot", "persona", base);
+  check(
+    "persona",
+    "persona mode explains <examples> and has no caricature section without one",
+    faithful.includes("<examples> are real past exchanges by Clone") &&
+      !faithful.includes("<caricature>"),
+  );
+  const loud = getSystemPrompt("Bot", "persona", { ...base, caricature: "turn it up" });
+  check(
+    "persona",
+    "a caricature sits after the persona block",
+    loud.indexOf("</persona>") < loud.indexOf("<caricature>") && loud.includes("turn it up"),
+  );
+  check(
+    "persona",
+    "the fine-tune fallback prompt does not promise <examples>",
+    !getSystemPrompt("Bot", "persona", base, false).includes("<examples>"),
+  );
+  check(
+    "persona",
+    "null optional fields count as absent",
+    validatePersona({ baseDescription: "", caricature: null, examplesFile: null }, "p.json", true)
+      .caricature === undefined,
+  );
+  check(
+    "persona",
+    "plain mode mentions neither examples nor caricature",
+    !getSystemPrompt("Bot", "plain", { ...base, caricature: "x" }).match(/<examples>|<caricature>/),
+  );
+  check(
+    "persona",
+    "a non-string caricature throws",
+    throws(() => validatePersona({ baseDescription: "", caricature: 5 }, "p.json", true)),
+  );
+  check(
+    "persona",
+    "a non-boolean style rule throws",
+    throws(() =>
+      validatePersona({ baseDescription: "", styleRules: { lowercase: "yes" } }, "p.json", true),
+    ),
+  );
+  check(
+    "persona",
+    "valid optional fields are kept",
+    validatePersona(
+      {
+        baseDescription: "",
+        examplesFile: "bank.json",
+        styleRules: { lowercase: true },
+        caricature: "x",
+      },
+      "p.json",
+      true,
+    ).styleRules?.lowercase === true,
+  );
+}
+
+/** Verify a persona-mode reply sends the examples as a quoted user message before history. */
+async function checkPersonaReply(): Promise<void> {
+  const saved = process.env.BOT_MODE;
+  process.env.BOT_MODE = "persona";
+  setExampleBank(fixtureBank());
+  try {
+    const { requests, failed } = await replyAfterFailures([]);
+    const messages = (requests[0] ?? []) as Array<{ role: string; content: unknown }>;
+    const examplesAt = messages.findIndex(
+      (m) =>
+        m.role === "user" && typeof m.content === "string" && m.content.startsWith("<examples>"),
+    );
+    const firstTurn = messages.findIndex((m) => m.content === "alice: turn 1");
+    check(
+      "persona",
+      "the request quotes <examples> before the conversation",
+      !failed && examplesAt > 0 && firstTurn > examplesAt,
+    );
+    check(
+      "persona",
+      "the closest example (axis 0, from the fake embedding) is included",
+      typeof messages[examplesAt]?.content === "string" &&
+        messages[examplesAt].content.includes("Clone: zero"),
+    );
+  } finally {
+    setExampleBank(null);
+    if (saved === undefined) delete process.env.BOT_MODE;
+    else process.env.BOT_MODE = saved;
+  }
+}
+
 void (async () => {
   let exitCode = 0;
   try {
@@ -1303,6 +1655,11 @@ void (async () => {
     checkVersion();
     checkPersonaText();
     checkPersonaValidation();
+    checkExchangeBuilder();
+    await checkExampleBank();
+    checkStyleRules();
+    checkPersonaPrompt();
+    await checkPersonaReply();
     checkReplyChain();
     await checkReplyRecovery();
     await checkDefaultModel();

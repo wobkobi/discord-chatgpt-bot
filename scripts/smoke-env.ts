@@ -25,6 +25,10 @@ for (const key of [
   delete process.env[key];
 }
 process.env.ENCRYPTION_KEY = "smoke-test-key";
+// A fixed persona with no clone user. Without it the local data/persona.json is loaded, and a
+// persona or fine-tune check then reads that user's clone memory with the fake key above,
+// which cannot decrypt it, so loadData renames the real file to .corrupt-<ts>.
+process.env.PERSONA_FILE = "scripts/fixtures/persona.json";
 process.env.LOG_LEVEL = "error";
 
 export {};

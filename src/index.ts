@@ -6,6 +6,8 @@
 import { getBotMode } from "@/config/botMode";
 import { loadGuildConfigs } from "@/config/index";
 import { handleNewMessage, run } from "@/controllers/messageController";
+import { personaExamplesFile } from "@/services/characterService";
+import { requireExampleBank } from "@/services/exampleBank";
 import { getOpenAIClient } from "@/services/openaiClient";
 import { initialiseCloneMemory } from "@/store/cloneMemory";
 import { initialiseUserMemory, migrateUserMemoryFiles } from "@/store/userMemory";
@@ -33,10 +35,12 @@ import { fileURLToPath, pathToFileURL } from "url";
 // Determine environment and command path
 const BOT_TOKEN = getRequired("BOT_TOKEN");
 
-// Resolved before login so an unknown BOT_MODE, or a fine-tune mode with no model named,
-// stops the bot here rather than failing every message after it reports ready
+// Resolved before login so an unknown BOT_MODE, a fine-tune mode with no model named, or a
+// persona with no example bank stops the bot here rather than failing every message after
+// it reports ready
 logger.info(`🎭 Bot mode: ${getBotMode()}`);
 if (getBotMode() === "finetune") getRequired("FINE_TUNED_MODEL_NAME");
+if (getBotMode() === "persona") requireExampleBank(personaExamplesFile);
 const __filename = fileURLToPath(import.meta.url);
 const isRunningTS = __filename.endsWith(".ts");
 const buildCommandsPath = join(resolve(), "build", "commands");

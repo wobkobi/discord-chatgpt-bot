@@ -92,8 +92,11 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
     `FINE_TUNED_SUPPORTS_VISION=true`. If the fine-tuned model no longer exists, the reply falls
     back to `OPENAI_MODEL` in `persona` mode when the persona file has a `baseDescription`,
     otherwise in `plain` mode.
-  - `persona` - `OPENAI_MODEL` (default `gpt-6-luna`) with the persona file's `baseDescription` and,
-    on every reply, recent messages from `cloneUserId` as style samples.
+  - `persona` - `OPENAI_MODEL` (default `gpt-6-luna`) with the persona file's `baseDescription` (and
+    `caricature`, if set). On every reply it also gets about 16 real exchanges by the cloned person
+    from the example bank, mostly the ones closest to the current conversation, plus their recent
+    messages as style samples. The example bank is required: without it the bot stops at startup.
+    See [Building a persona](#-building-a-persona).
   - `plain` - `OPENAI_MODEL` with neither.
 - **Memory**: Each exchange is saved per user (encrypted, capped at 4,000 characters) and shown to
   the model as dated notes, kept separate per server, DM and `/ask`. Threads reset after 10
@@ -104,10 +107,46 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
   reach the model as their name plus the image.
 - **Logging**: Daily-rotating logs in `logs/`, level set by `LOG_LEVEL`.
 - **Persona file**: Loaded from `PERSONA_FILE` if set, then `data/persona.json`, then
-  `src/config/persona.json`. Keys: `cloneUserId` (quoted), `baseDescription`, and an optional `name`
-  (the cloned user's display name for style samples). Markdown emphasis, escaped quotes and em
-  dashes in the description are cleaned at load with a warning. The Discord formatting guide is
-  built in; set `USE_MARKDOWN_GUIDE=false` to leave it out of the prompt.
+  `src/config/persona.json`. Keys:
+  - `cloneUserId` (quoted) and `baseDescription`.
+  - `name` (optional): the cloned person's display name, used in the examples and style samples.
+  - `examplesFile` (optional): the example bank, relative to the persona file. Defaults to
+    `persona-examples.json` beside it.
+  - `caricature` (optional): free text saying what to exaggerate. The bot keeps the person's real
+    voice from the examples and turns these traits up well past life-size. Leave it out for a
+    faithful clone.
+  - `styleRules` (optional): switches applied to every reply outside code: `lowercase`,
+    `stripTrailingPeriod` (one full stop at the end of a line; `...` stays) and `stripDashes` (em
+    and en dashes become commas).
+
+  Markdown emphasis, escaped quotes and em dashes in the description and caricature are cleaned at
+  load with a warning. The Discord formatting guide is built in; set `USE_MARKDOWN_GUIDE=false` to
+  leave it out of the prompt.
+
+---
+
+## 🎭 Building a persona
+
+A persona is built from a person's real Discord messages.
+
+1. Export the channels they talk in with
+   [DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter):
+   - Use the format **JSON** and log in with a bot token, not your own account.
+   - Export whole channels, not only their messages, so the builder can see what they replied to.
+   - Set **After** to 6-12 months back, and turn **Download assets** off.
+2. Build the example bank and a draft persona. `--user` takes a user ID or a name. `--notes` is
+   optional and adds a drafted `caricature` built from your notes.
+
+   ```powershell
+   npx tsx scripts/build-persona.ts --export "fine tuning/exports/alice" --user alice --out "fine tuning/built/alice" --describe --notes "always bragging about her cat"
+   ```
+
+   This writes `persona-examples.json` and `persona.draft.json`, and prints five sample exchanges so
+   you can check the grouping. It needs `OPENAI_API_KEY` in `.env`. Embedding a few thousand
+   exchanges costs a few cents.
+
+3. Review and edit `persona.draft.json`, then save it as `persona.json`. Copy both files into the
+   bot's `data/` folder and set `BOT_MODE=persona`.
 
 ---
 
