@@ -2,13 +2,14 @@
 // Manages incoming Discord messages: applies rate limits, tracks conversation threads,
 // updates long-term memory, triggers AI reply generation, and persists chat state.
 
-import { cloneUserId } from "@/services/characterService";
+import { cloneUserId, getStyleRules } from "@/services/characterService";
 import {
-  MEMORY_REPLY_MAX_CHARS,
-  MEMORY_USER_MAX_CHARS,
+  applyStyleRules,
   formatChannelHistoryLine,
   joinChannelHistory,
   linkMentions,
+  MEMORY_REPLY_MAX_CHARS,
+  MEMORY_USER_MAX_CHARS,
   replaceGifUrls,
   resolveMentions,
   truncateForMemory,
@@ -558,6 +559,10 @@ async function replyInThread(
     if (interject) return;
     output = message.guild ? replaceEmojiShortcodes(reaction.label, message.guild) : reaction.label;
   }
+
+  // Persona typing habits, applied before anything is stored so history matches what was sent
+  const rules = getStyleRules();
+  if (rules && !failed) output = applyStyleRules(output, rules);
 
   // Only the sent text carries <@id> tags; history and memory keep "@Name", since stored
   // mention tags are stripped from the prompt and the model would lose who was named

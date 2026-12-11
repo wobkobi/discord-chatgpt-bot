@@ -1,6 +1,12 @@
 {
-  "comment": "Rename this file to persona.json to activate it. \"name\" is optional: the cloned user's display name, used in style samples (the bot's name when left out).",
+  "comment": "Rename this file to persona.json to activate it. Build the real one with scripts/build-persona.ts (see the README); persona mode also needs persona-examples.json beside it. name, examplesFile, caricature and styleRules are optional.",
   "cloneUserId": "1234567890",
   "name": "Alice",
-  "baseDescription": "Your persona description goes here."
+  "baseDescription": "Your persona description goes here.",
+  "caricature": "Optional: which of Alice's traits to exaggerate. Leave this key out for a faithful clone.",
+  "styleRules": {
+    "lowercase": true,
+    "stripTrailingPeriod": true,
+    "stripDashes": true
+  }
 }

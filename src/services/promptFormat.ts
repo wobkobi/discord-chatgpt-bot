@@ -4,6 +4,7 @@
 // line. Nothing here touches Discord or OpenAI, so the smoke test exercises it directly.
 
 import { GeneralMemoryEntry } from "@/types/memory";
+import type { StyleRules } from "@/types/persona";
 import { DateTime } from "luxon";
 
 /** Longest user message kept in long-term memory, in characters. */
@@ -464,4 +465,54 @@ export function formatCurrentTime(ms: number, zone?: string): string {
 export function closeTruncatedReply(text: string): string {
   const fences = text.match(/```/g)?.length ?? 0;
   return fences % 2 === 1 ? `${text}\n\`\`\`\n…` : `${text}…`;
+}
+
+/**
+ * Spans {@link applyStyleRules} leaves untouched: fenced and inline code, URLs, and Discord
+ * tokens such as <:emote:id>.
+ */
+const STYLE_PROTECTED_RE = /```[\s\S]*?```|`[^`\n]+`|https?:\/\/\S+|<[^<>\s]+>/g;
+
+/** Private-use characters marking where a protected span was taken out. */
+const SLOT_OPEN = "\uE000";
+const SLOT_CLOSE = "\uE001";
+
+/** An em dash, or an en dash unless it sits between digits ("2020–2021" is a range). */
+const DASH = "(?:—|(?<!\\d)–|–(?!\\d))";
+
+/**
+ * Bend a persona-mode reply toward how the clone types. The model drifts back to tidy
+ * assistant punctuation however good the examples are, so a few habits are enforced here.
+ * Code, URLs and Discord tokens are swapped for placeholders first, so the line rules see
+ * real line starts and ends rather than the edges of a code span, and nothing inside them
+ * changes.
+ * - stripDashes: a dash is dropped at the start or end of a line or after punctuation, and
+ *   becomes ", " elsewhere.
+ * - stripTrailingPeriod: one full stop at the end of a line is removed; "..." stays.
+ * - lowercase: all remaining text is lowercased. Mentions still link, since linkMentions
+ *   ignores case.
+ * @param text - The whole reply, code included.
+ * @param rules - The persona's rules; undefined leaves the text unchanged.
+ * @returns The adjusted text.
+ */
+export function applyStyleRules(text: string, rules: StyleRules | undefined): string {
+  if (!rules) return text;
+  const slots: string[] = [];
+  let out = text.replace(STYLE_PROTECTED_RE, (span) => {
+    slots.push(span);
+    return `${SLOT_OPEN}${slots.length - 1}${SLOT_CLOSE}`;
+  });
+  if (rules.stripDashes) {
+    out = out
+      .replace(new RegExp(`(^|\\n)[ \\t]*${DASH}[ \\t]*`, "g"), "$1")
+      .replace(new RegExp(`[ \\t]*${DASH}[ \\t]*(?=\\n|$)`, "g"), "")
+      .replace(new RegExp(`([.,!?;:])[ \\t]*${DASH}[ \\t]*`, "g"), "$1 ")
+      .replace(new RegExp(`[ \\t]*${DASH}[ \\t]*`, "g"), ", ");
+  }
+  if (rules.stripTrailingPeriod) out = out.replace(/(?<!\.)\.(?!\.)(?=[ \t]*$)/gm, "");
+  if (rules.lowercase) out = out.toLowerCase();
+  return out.replace(
+    new RegExp(`${SLOT_OPEN}(\\d+)${SLOT_CLOSE}`, "g"),
+    (_, i: string) => slots[Number(i)] ?? "",
+  );
 }
