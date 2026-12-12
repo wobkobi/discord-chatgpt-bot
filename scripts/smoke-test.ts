@@ -11,12 +11,14 @@
 import "./smoke-env";
 
 import { resolveBotMode } from "@/config/botMode";
+import { botLocale } from "@/config/locale";
 import { catchUpExampleBank, novelExchanges } from "@/services/bankCatchUp";
 import {
   FINE_TUNE_SYSTEM_TEMPLATE,
   finishPersonaReply,
   formatExampleBlock,
   getSystemPrompt,
+  localeRule,
   markdownGuide,
   normalisePersonaText,
   pickStyleSamples,
@@ -89,6 +91,7 @@ import {
 import { planPayloads, sendChunked, splitMessage } from "@/utils/discordSend";
 import { decrypt, encrypt, loadData, saveData } from "@/utils/fileUtils";
 import { hasUnresolvedGif, slugToQuery, stripGifReferences } from "@/utils/gifResolver";
+import { countQuotes, type PhraseMessage, phraseWords, repeatedPhrases } from "@/utils/phraseStats";
 import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
@@ -1295,6 +1298,52 @@ function checkPersonaValidation(): void {
 }
 
 /**
+ * Verify the builder's phrase stats: a habit used across days ranks, a one-day burst and a word
+ * everyone uses don't, a longer habit replaces its own fragment, and quotes are counted per
+ * part of a burst.
+ */
+function checkPhraseStats(): void {
+  const messages: PhraseMessage[] = [];
+  for (let d = 1; d <= 5; d++) {
+    const day = `2026-01-0${d}`;
+    messages.push({ authorId: "me", text: "bro what are you on about", day });
+    messages.push({ authorId: "me", text: "lol ok", day });
+    messages.push({ authorId: "you", text: "lol nice", day });
+    messages.push({ authorId: "you", text: "lol", day });
+    // Background chatter, so the group's per-message rate is realistic
+    for (let i = 0; i < 4; i++) messages.push({ authorId: "you", text: "ok cool", day });
+  }
+  // A bit repeated five times, all on one day
+  for (let i = 0; i < 5; i++)
+    messages.push({ authorId: "me", text: "hot fetus", day: "2026-01-09" });
+  const phrases = repeatedPhrases(() => messages, "me").map((p) => p.phrase);
+  check(
+    "phrases",
+    "a phrase used on several days ranks, as its longest form",
+    phrases.includes("bro what are you on about") && !phrases.includes("bro what"),
+  );
+  check(
+    "phrases",
+    "a one-day bit and a word the whole group uses don't count as habits",
+    !phrases.includes("hot fetus") && !phrases.includes("lol"),
+  );
+  check(
+    "phrases",
+    "emote names, links and mentions are not words",
+    phraseWords(":asuza_laugh: lol @bob https://x.co/a :yay:").join(" ") === "lol",
+  );
+  const counts = countQuotes(
+    'You say “bro what / are you on about” and "hot fetus" and “never said” and “lisacat”.',
+    ["Bro what", "are you on   about", "bro what", "hot fetus", ":lisacat: :lisacat: :lisacat:"],
+  );
+  check(
+    "phrases",
+    "quotes are counted per burst part, ignoring case, spacing and emote names; unseen ones are 0",
+    counts.map((c) => c.uses).join(",") === "1,1,0,0",
+  );
+}
+
+/**
  * Verify {@link buildReplyChain} follows replyToId links only, so a sibling branch of the
  * same thread is neither in the prompt nor deduplicated out of memory.
  */
@@ -1879,6 +1928,47 @@ function checkPersonaPrompt(): void {
   } finally {
     setExampleBank(null);
   }
+  const savedLocale = process.env.BOT_LOCALE;
+  try {
+    delete process.env.BOT_LOCALE;
+    const none = getSystemPrompt("Bot", "persona", base);
+    process.env.BOT_LOCALE = "en-nz";
+    const kiwi = getSystemPrompt("Bot", "persona", base);
+    const plainKiwi = getSystemPrompt("Bot", "plain", base);
+    check("locale", "no BOT_LOCALE adds no language line", !none.includes("Language:"));
+    check("locale", "the tag is canonicalised", botLocale() === "en-NZ");
+    check(
+      "locale",
+      "BOT_LOCALE names the region, its time and the slang guard in persona mode",
+      kiwi.includes("Language: write English the way people in New Zealand do") &&
+        kiwi.includes("New Zealand time") &&
+        kiwi.includes("Only use slang the way your examples do"),
+    );
+    check(
+      "locale",
+      "plain mode gets the language line without the examples guard",
+      plainKiwi.includes("people in New Zealand") && !plainKiwi.includes("your examples"),
+    );
+    check(
+      "locale",
+      "fine-tune mode is left alone",
+      !getSystemPrompt("Bot", "finetune", base).includes("Language:"),
+    );
+    check(
+      "locale",
+      "a tag without a region asks only for the language",
+      localeRule("de", false) === "Language: write in German.",
+    );
+    process.env.BOT_LOCALE = "en_NZ";
+    check(
+      "locale",
+      "an invalid tag throws",
+      throws(() => botLocale()),
+    );
+  } finally {
+    if (savedLocale === undefined) delete process.env.BOT_LOCALE;
+    else process.env.BOT_LOCALE = savedLocale;
+  }
   check(
     "persona",
     "the fine-tune fallback prompt does not promise <examples>",
@@ -2254,6 +2344,7 @@ void (async () => {
     checkPersonaText();
     checkPersonaValidation();
     checkExchangeBuilder();
+    checkPhraseStats();
     await checkExampleBank();
     checkStyleRules();
     checkPersonaPrompt();

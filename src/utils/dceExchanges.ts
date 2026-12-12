@@ -51,7 +51,7 @@ export const DEFAULT_EXCHANGE_OPTIONS: ExchangeOptions = {
 };
 
 /** Message types that carry chat; joins, pins, boosts and the like are skipped. */
-const CHAT_TYPES = new Set(["Default", "Reply"]);
+export const CHAT_TYPES: ReadonlySet<string> = new Set(["Default", "Reply"]);
 
 const URL_RE = /https?:\/\/\S+/g;
 
@@ -76,12 +76,11 @@ function displayName(who: { name: string; nickname?: string }): string {
 }
 
 /**
- * Make message text read the way the bot sees chat: user mentions become "@username",
- * custom emotes become :name: shortcodes, and channel and role tags become plain "#channel"
- * and "@role". The export writes mentions as "@nickname" using today's nicknames, which are
- * swapped for usernames through the message's mention list, longest first so one nickname
- * that prefixes another can't clip it. A raw <@id> tag not in that list becomes "@someone",
- * since a raw tag copied into a reply would ping a real person.
+ * Make message text read the way the bot sees chat: user mentions become "@username", custom emotes
+ * become :name: shortcodes, and channel and role tags become "#channel" and "@role". The export
+ * writes "@nickname" using today's nicknames; these are swapped for usernames longest first so a
+ * nickname that prefixes another can't clip it. A raw <@id> tag not in the mention list becomes
+ * "@someone" so a copied tag cannot ping anyone.
  * @param message - The exported message.
  * @returns Cleaned, trimmed text.
  */
@@ -125,15 +124,11 @@ function slimMessage(raw: DceMessage): DceMessage {
 }
 
 /**
- * Incremental reader for one DiscordChatExporter JSON file, fed as text chunks. A busy
- * channel's export passes 1 GB, beyond the longest string V8 can hold (about 512M chars), so
- * the file can't be read whole and passed to JSON.parse.
- *
- * It tracks nesting depth and string state character by character; strings are skipped as
- * a unit so braces and brackets inside message text never count. Each object that opens
- * directly inside the root's "messages" array is cut out and parsed on its own, and so is the
- * root "channel" object (for its ID). Every other root key is skipped. Chunk boundaries may fall anywhere,
- * including inside an escape sequence, because the state carries over between pushes.
+ * Incremental reader for one DiscordChatExporter JSON file, fed as text chunks. A busy channel's
+ * export passes 1 GB, beyond V8's longest string (~512M chars), so JSON.parse can't take it whole.
+ * It tracks depth and string state per character (strings are skipped whole, so braces in text
+ * never count) and parses each object directly inside the root "messages" array, plus the root
+ * "channel" object, on its own. Other root keys are skipped.
  */
 export class DceExportParser {
   private readonly messages: DceMessage[] = [];
@@ -261,14 +256,11 @@ export function resolveTarget(exports: DceExport[], who: string): { id: string; 
 }
 
 /**
- * Build the person's exchanges from one channel. Consecutive messages of theirs less than
- * `burstGapMs` apart are one reply, joined with newlines, so their habit of sending several
- * short messages survives. Context is the message the burst's first message replied to, or
- * else up to `maxContext` messages from others just before it, within `contextWindowMs` and
- * after their own previous message. Bot messages only count as context when the burst is a
- * Discord reply to one, which keeps counters and reaction logs out while keeping real replies
- * to a bot. A link bot's `from @Name` repost counts as that person's message. Bursts that are
- * empty, link-only, or outside the length limits are dropped.
+ * Build the person's exchanges from one channel. Messages of theirs under `burstGapMs` apart form
+ * one reply, joined with newlines. Context is the message the burst replied to, else up to
+ * `maxContext` messages from others just before it, within `contextWindowMs` and after their own
+ * previous message. Bot messages count only when the burst replies to one; a link bot's repost
+ * marked `from @Name` counts as that person's. Empty, link-only or over-limit bursts are dropped.
  * @param channel - One parsed export file.
  * @param targetId - The person's user ID.
  * @param options - Grouping and filter limits.

@@ -30,13 +30,10 @@ const SPLAT = Symbol.for("splat");
 const ANSI_SGR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
 
 /**
- * Build the body of a log line from the message, any extra arguments, and error stacks.
- * winston 3 handles extra arguments unevenly: when the first one is an object it merges it
- * into info, appending an Error's message to info.message and copying its stack onto
- * info.stack, but any other argument (a string, a number, a second Error) is left only in
- * info[SPLAT] and would otherwise be dropped. Primitives are appended to the first line;
- * stacks go on the following lines. When the stack already contains the whole first line
- * (logger.error(err) with no prefix), the stack is printed alone to avoid repeating it.
+ * Build the body of a log line from the message, extra arguments and error stacks. winston 3 merges
+ * a first object argument into info (an Error's message and stack included) but leaves any other
+ * argument only in info[SPLAT], where it would be dropped. Primitives are appended to the first
+ * line and stacks go on following lines; a stack containing the whole first line is printed alone.
  * @param info - The log entry after the timestamp and errors formats have run.
  * @returns The message text, possibly spanning several lines.
  */

@@ -9,7 +9,8 @@ import logger from "@/utils/logger";
 import { Guild, Message } from "discord.js";
 
 /**
- * Escape TeX sequences so they render correctly within Discord markdown by wrapping them in backticks.
+ * Escape TeX sequences so they render correctly within Discord markdown by wrapping them in
+ * backticks.
  * @param text - Raw text potentially containing LaTeX bracket sequences.
  * @returns The input text with all `\[...\]` sequences escaped.
  */
@@ -37,29 +38,11 @@ export function applyDiscordMarkdownFormatting(text: string): string {
 }
 
 /**
- * Resolve every emote reference in a message against the guild's live emoji cache.
- *
- * The model writes shortcodes in whatever case it feels like - usually all lowercase, since
- * that is the convention for built-in emoji - so `:britishcat:` has to resolve the emote named
- * `britishCat` rather than ship as literal text. An exact match still wins, because a guild may
- * hold two emotes whose names differ only by case.
- *
- * Shortcodes and already-written tags are matched in one alternation so a well-formed
- * `<:name:id>` is consumed whole. Matching shortcodes on their own rewrites the `:name:` nested
- * inside such a tag and yields `<<:name:id>id>`, which renders as nothing.
- *
- * A tag is re-resolved by name rather than trusted, because an emote that has since been renamed,
- * deleted or re-uploaded carries a dead ID. Resolution goes through `emoji.toString()`, which
- * supplies the `a:` prefix animated emotes require - an animated emote sent as a static
- * `<:name:id>` tag does not render.
- *
- * References that resolve to nothing are dropped along with the spaces or tabs before them,
- * since a literal `:name:` or a dead tag is noise to the reader; newlines are kept so dropping
- * a reference never joins two lines. All-digit shortcodes are left untouched so clock times
- * such as `10:30:45` survive.
- *
- * Code is never rewritten: fenced blocks and inline code spans are passed through as-is, since
- * `std::string::npos` or a slice like `x[1:step:2]` would otherwise lose their `:name:` part.
+ * Resolve every emote reference in a message against the guild's live emoji cache. Shortcodes match
+ * case-insensitively (the model writes `:britishcat:` for `britishCat`), though an exact match
+ * wins. Tags are re-resolved by name since renamed or deleted emotes carry dead IDs. Unresolved
+ * references are dropped with the spaces or tabs before them; all-digit shortcodes (`10:30:45`) and
+ * code (fences, inline spans) are left untouched.
  * @param text - The message text containing shortcodes or emote tags.
  * @param guild - The Discord guild from which to resolve custom emoji.
  * @returns The text with each reference replaced by a live tag, and unresolvable ones removed.
@@ -70,9 +53,13 @@ export function replaceEmojiShortcodes(text: string, guild: Guild): string {
     const emoji =
       guild.emojis.cache.find((e) => e.name === name) ??
       guild.emojis.cache.find((e) => e.name?.toLowerCase() === lower);
+    // toString supplies the `a:` prefix animated emotes need; a static tag for one renders nothing
     return emoji ? emoji.toString() : null;
   };
 
+  // One alternation consumes a well-formed `<:name:id>` whole; matching `:name:` alone would rewrite
+  // the part nested inside it and yield `<<:name:id>id>`. Newlines are kept so dropping a reference
+  // never joins two lines.
   const replaceInProse = (prose: string): string =>
     prose.replace(
       /([ \t]*)(?:<a?:([A-Za-z0-9_]+):\d+>|:([A-Za-z0-9_]{2,}):)/g,
@@ -303,7 +290,8 @@ export function resolveReactTag(text: string, guild: Guild | null): ResolvedReac
  * @param message - The original Discord message.
  * @param role - Sender role in the conversation ('user' or 'assistant').
  * @param botName - Bot display name, used as the name when role is 'assistant'.
- * @returns A ChatMessage containing id, role, name, display name, content, optional replyToId, and any image attachments.
+ * @returns A ChatMessage containing id, role, name, display name, content, optional replyToId, and
+ *   any image attachments.
  */
 export function createChatMessage(
   message: Message,

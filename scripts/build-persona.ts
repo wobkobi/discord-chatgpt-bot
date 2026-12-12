@@ -3,15 +3,19 @@
 // exchanges with embeddings (persona-examples.json), and with --describe a draft persona file
 // (persona.draft.json) whose description, styleRules and optional caricature the model writes
 // from their messages, for review before it becomes persona.json. --describe-only redrafts
-// the persona file without rebuilding the bank.
+// the persona file without rebuilding the bank. With BOT_LOCALE set in .env, the description
+// is spelt for that locale.
 //
 //   npx tsx scripts/build-persona.ts --export <folder> --user <id|name> --out <folder>
 //     [--describe | --describe-only] [--notes "<caricature notes>"] [--name <display name>] [--max 3000]
 //     [--model <chat model>]
 
+import { botLocale } from "@/config/locale";
 import { encodeVector } from "@/services/exampleBank";
 import type { BankSource, ExampleBankFile } from "@/types/exampleBank";
 import {
+  CHAT_TYPES,
+  cleanContent,
   collectExchanges,
   type DceExport,
   DceExportParser,
@@ -23,6 +27,12 @@ import {
   type TypingStats,
 } from "@/utils/dceExchanges";
 import { getOptional, getRequired } from "@/utils/env";
+import {
+  countQuotes,
+  type PhraseMessage,
+  type RepeatedPhrase,
+  repeatedPhrases,
+} from "@/utils/phraseStats";
 import { createReadStream, mkdirSync, readdirSync, writeFileSync } from "fs";
 import OpenAI from "openai";
 import path from "path";
@@ -43,6 +53,8 @@ const DESCRIBE_SUBSTANTIVE = 220;
 const DESCRIBE_RANDOM = 100;
 /** Shortest reply counted as substantive. */
 const SUBSTANTIVE_REPLY_CHARS = 25;
+/** Fewest messages a quote in the draft should appear in before it reads as a habit. */
+const QUOTE_MIN_USES = 3;
 const DEFAULT_DRAFT_MODEL = "gpt-6.1-terra";
 
 const { values: args } = parseArgs({
@@ -97,6 +109,21 @@ async function readExports(folder: string): Promise<DceExport[]> {
 }
 
 /**
+ * Every human chat message in the exports, reduced for {@link repeatedPhrases}. A generator,
+ * so the whole group's messages are never copied into one array.
+ * @param exports - The parsed exports.
+ * @yields {PhraseMessage} Author, cleaned text and UTC day of each message.
+ */
+function* phraseMessages(exports: readonly DceExport[]): Generator<PhraseMessage> {
+  for (const e of exports) {
+    for (const m of e.messages) {
+      if (m.author.isBot || !CHAT_TYPES.has(m.type)) continue;
+      yield { authorId: m.author.id, text: cleanContent(m), day: m.timestamp.slice(0, 10) };
+    }
+  }
+}
+
+/**
  * Embed every exchange in batches, logging progress.
  * @param openai - Client.
  * @param texts - Text per exchange.
@@ -141,6 +168,9 @@ function sample<T>(items: readonly T[], count: number): T[] {
  * @param exchanges - Their exchanges.
  * @param stats - Measured typing habits, passed so the description states them exactly.
  * @param notes - Caricature notes from --notes, if any.
+ * @param locale - Canonical tag from BOT_LOCALE, if set; the description is spelt for it.
+ * @param phrases - What they really repeat, from {@link repeatedPhrases}; the only source of
+ *   quoted catchphrases, so a joke made once in the sample doesn't become a signature.
  * @returns The drafted fields.
  */
 async function draftDescription(
@@ -149,6 +179,8 @@ async function draftDescription(
   exchanges: TimedExchange[],
   stats: TypingStats,
   notes: string | undefined,
+  locale: string | undefined,
+  phrases: readonly RepeatedPhrase[],
 ): Promise<{ baseDescription: string; caricature?: string }> {
   const model = args.model ?? getOptional("OPENAI_MODEL", DEFAULT_DRAFT_MODEL);
   const substantive = exchanges.filter(
@@ -166,13 +198,18 @@ async function draftDescription(
     `Read the exchanges (other people's lines, then ${name}'s reply) and write it in the second person ("You are ...", "You always ..."), plain text, no markdown, 300-450 words. Cover:`,
     "- Their role in the group: instigator, hype man, contrarian, the one everyone roasts, the mum friend, the chaos goblin, and so on. Their energy and attitude.",
     "- Their sense of humour: what kind of jokes, bits and running gags they do, and how mean, dark, dry or absurd it gets.",
-    "- Hot takes, strong opinions, obsessions and pet hates, with their actual words.",
-    "- How they treat specific friends, by the usernames in the exchanges: who they roast, back up, flirt with, argue with, or defer to.",
+    "- Hot takes, strong opinions, obsessions and pet hates that come up again and again.",
+    "- How they usually treat specific friends, by the usernames in the exchanges: who they roast, back up, flirt with, argue with, or defer to.",
     "- What gets them hyped, annoyed, defensive or soft, and how each sounds.",
-    "- Signature phrases and reactions, quoted.",
+    "- Signature phrases and reactions, quoted from the repeated phrases list.",
+    "- Custom emotes appear as :name: in the exchanges. If one is a habit, name it exactly as :name:; never quote an emote's name as if it were a word they type.",
     "- One short paragraph on typing habits only (caps, punctuation, bursts), since the examples show the rest.",
     'Be specific and vivid, and commit: write what they do, not what they sometimes might do. No hedges like "can also be" or "occasionally" unless it is genuinely rare. Keep their edge: if they are crude, rude, petty or unhinged, say so plainly rather than softening it. Do not add rules about what they don\'t do, except one closing line saying they never sound like an AI assistant (no polished paragraphs, bullet lists or offers of help).',
     "Only use what the messages show; don't invent facts about their life.",
+    `Describe patterns, not moments. The exchanges are a random sample, so a joke, insult or story that appears once in them happened once: describe the kind of thing they say instead of quoting it, and don't name one-off events. The bot sees those moments itself when a chat comes close to one. Quote only phrases from the repeated phrases list, which counts how many days ${name} used each, word for word as listed.`,
+    locale
+      ? `Write it in ${new Intl.DisplayNames(["en"], { type: "language" }).of(locale) ?? locale} spelling.`
+      : "",
     notes
       ? 'Also write "caricature": 80-200 words naming which of their real traits to exaggerate well past life-size for comedy, merged with the user\'s notes. It sits on top of the description, so do not repeat the description; only say what gets turned up.'
       : "",
@@ -183,6 +220,9 @@ async function draftDescription(
   const user = [
     `Measured over ${stats.lines} lines: ${pct(stats.lowercase)} all lowercase, ${pct(stats.trailingPeriod)} end in a full stop, ${pct(stats.dashes)} use a dash, median message ${stats.medianReplyChars} characters.`,
     notes ? `Caricature notes from the user:\n${notes}` : "",
+    phrases.length
+      ? `Phrases ${name} repeats far more than the rest of the group (days used):\n${phrases.map((p) => `${p.phrase} (${p.days})`).join("\n")}`
+      : `No phrase recurs often enough to quote; describe their voice without quotes.`,
     `${shown.length} exchanges, oldest first, each ending with ${name}'s reply (a burst sent together is one reply on several lines):`,
     shown.join("\n---\n"),
   ]
@@ -270,6 +310,7 @@ void (async () => {
   if (args.notes && !args.describe && !args["describe-only"]) {
     throw new Error("--notes needs --describe or --describe-only");
   }
+  const locale = botLocale();
 
   const exports = await readExports(args.export);
   const target = resolveTarget(exports, args.user);
@@ -296,10 +337,40 @@ void (async () => {
   if (!describeOnly) await writeBank(openai, name, exchanges, args.out, bankSources(exports));
 
   if (args.describe || describeOnly) {
-    const drafted = await draftDescription(openai, name, exchanges, stats, args.notes);
+    const phrases = repeatedPhrases(() => phraseMessages(exports), target.id);
+    console.log(
+      `Repeated phrases: ${phrases
+        .slice(0, 15)
+        .map((p) => `${p.phrase} (${p.days})`)
+        .join(", ")}`,
+    );
+    const drafted = await draftDescription(
+      openai,
+      name,
+      exchanges,
+      stats,
+      args.notes,
+      locale,
+      phrases,
+    );
+    // Audit: a quote they barely said is a one-off the model treated as a trait
+    const ownTexts = exports
+      .flatMap((e) => e.messages)
+      .filter((m) => m.author.id === target.id)
+      .map(cleanContent);
+    const rare = countQuotes(
+      `${drafted.baseDescription}\n${drafted.caricature ?? ""}`,
+      ownTexts,
+    ).filter((q) => q.uses < QUOTE_MIN_USES);
+    const rareNote = rare.map((q) => `"${q.quote}" (${q.uses})`).join(", ");
+    if (rare.length) {
+      console.warn(`Quotes said fewer than ${QUOTE_MIN_USES} times, check them: ${rareNote}`);
+    }
     // Rules switch on only for habits the person shows nearly always, or nearly never
     const draft = {
-      comment: "Review and edit, then save as persona.json beside persona-examples.json.",
+      comment:
+        "Review and edit, then save as persona.json beside persona-examples.json." +
+        (rare.length ? ` Quotes said fewer than ${QUOTE_MIN_USES} times: ${rareNote}` : ""),
       cloneUserId: target.id,
       name,
       styleRules: {

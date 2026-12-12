@@ -2,6 +2,7 @@
 // Loads persona configuration and builds the static and dynamic system messages for the AI.
 
 import { BotMode, getBotMode } from "@/config/botMode";
+import { botLocale } from "@/config/locale";
 import { DATA_DIR } from "@/config/paths";
 import { activeExampleBank } from "@/services/exampleBank";
 import { namesFor, usernameOf } from "@/services/peopleService";
@@ -99,20 +100,15 @@ function validateStyleRules(raw: unknown, file: string): StyleRules {
 }
 
 /**
- * Check a parsed persona file has the fields the bot reads. Without this a file missing
- * `baseDescription` loads fine and then fails on every message instead of at startup.
- *
- * Strict only where a bad field would break replies. A numeric `cloneUserId` is stringified
- * with a warning, since an unquoted ID in a deployed file would otherwise crash-loop the
- * bot. Outside persona mode the description is never sent, so a missing or non-string one
- * (and a `cloneUserId` of any other type) is replaced by "" with a warning. A non-string
- * `name` is ignored with a warning in every mode, and unknown keys (usually a typo of a
- * known one) are listed in a single warning. The optional `examplesFile`, `caricature` and
- * `styleRules` are strict in every mode: a wrong type there is a mistake in a file written
- * for persona mode.
+ * Check a parsed persona file has the fields the bot reads, so a bad file fails at startup. Strict
+ * only where a bad field would break replies: `examplesFile`, `caricature` and `styleRules` always.
+ * Outside persona mode a bad description or non-string `cloneUserId` becomes "" with a warning; a
+ * numeric `cloneUserId` is stringified with one. A non-string `name` is ignored and unknown keys
+ * are listed in one warning.
  * @param raw - Parsed JSON from the persona file.
  * @param file - Path of the file, named in errors and warnings.
- * @param usePersona - Whether the bot runs in persona mode; taken from {@link getBotMode} by default.
+ * @param usePersona - Whether the bot runs in persona mode; taken from {@link getBotMode} by
+ *   default.
  * @returns The persona with `cloneUserId` defaulted to an empty string when absent.
  * @throws {Error} When the file is not an object, when `examplesFile` or `caricature` is not
  *   a string or `styleRules` is malformed, or in persona mode when `baseDescription` is not a
@@ -195,13 +191,11 @@ export function validatePersona(
 }
 
 /**
- * Tidy persona text written for a markdown renderer or saved through a double JSON encode,
- * neither of which the model should copy:
- * - A backslash before a quote is dropped (a double-escaped file leaves literal \" and \').
- * - Paired emphasis markers (*x*, **x**, ***x***, __x__) around non-space text are removed,
- *   keeping the text. Single underscores are left alone, so snake_case survives.
- * - An em or en dash, with any spaces or tabs around it, becomes " - ".
- * - Spaces at the end of a line are removed and the whole text is trimmed.
+ * Tidy persona text written for a markdown renderer or saved through a double JSON encode:
+ * - Drop a backslash before a quote (a double-escaped file leaves literal \" and \').
+ * - Remove paired emphasis markers (*x*, **x**, ***x***, __x__) around text; snake_case survives.
+ * - Turn an em or en dash, with any spaces or tabs around it, into " - ".
+ * - Strip trailing spaces on each line and trim the whole text.
  * @param text - Raw persona text.
  * @returns The cleaned text and a short label for each kind of fix applied (empty when none).
  */
@@ -313,14 +307,11 @@ export function getFineTuneFallbackMode(): BotMode {
 }
 
 /**
- * Discord formatting rules sent in the static system prompt, read from markdownGuide.txt in
- * the config folder beside this module (src/config under tsx, build/config once built; the
- * build script copies it there). It ships with the code rather than per bot because the maths
- * rules describe what replyService actually does: equations in \[ ... \] are stripped and
- * rendered as images, other LaTeX forms are not. The file is .txt, not .md, so Prettier never
- * reformats it - Prettier rewrites markdown syntax such as *italics* into _italics_, which
- * would teach the model the wrong forms. A missing file throws at startup, since it is part of
- * the build.
+ * Discord formatting rules for the static system prompt, read from markdownGuide.txt in the config
+ * folder beside this module (src/config under tsx, build/config once built). It ships with the code
+ * because its maths rules describe what replyService does: equations in \[ ... \] become images.
+ * The file is .txt so Prettier never rewrites *italics* into _italics_, which would teach the model
+ * the wrong forms. A missing file throws at startup.
  */
 export const markdownGuide = readFileSync(
   new URL("../config/markdownGuide.txt", import.meta.url),
@@ -367,16 +358,38 @@ function fineTuneName(botName: string): string {
 }
 
 /**
- * Build the static system message. Nothing in it changes between calls for the same bot and
- * mode, so OpenAI can prompt-cache it as the shared prefix of every request; per-guild and
- * per-call text goes in later messages.
- *
- * Fine-tune mode opens with the exact line the model was trained on, then only how input is
- * framed and the GIF section: its replies are a few words, so a length rule or formatting
- * guide could only pull it longer. Persona and plain modes open with the bot's identity. In
- * persona mode the persona block follows, then the caricature block when the persona has one,
- * and the input rules gain the <examples> rule. Then come the length rule and the markdown
- * guide (USE_MARKDOWN_GUIDE=false drops the guide).
+ * The language line for the configured BOT_LOCALE (see {@link botLocale}), worded from the tag so
+ * any locale works without a table. It names the region rather than listing local slang: a word
+ * list primes the model to drop those words into every reply, even ones the person never says.
+ * With examples it adds a guard that slang comes only from them.
+ * @param locale - Canonical BCP 47 tag, such as "en-NZ".
+ * @param withExamples - Whether the prompt carries <examples> to take slang from.
+ * @returns The "Language:" section of the system prompt.
+ */
+export function localeRule(locale: string, withExamples: boolean): string {
+  const { language, region } = new Intl.Locale(locale);
+  const languageName = new Intl.DisplayNames(["en"], { type: "language" }).of(language) ?? language;
+  const regionName = region && new Intl.DisplayNames(["en"], { type: "region" }).of(region);
+  const parts = regionName
+    ? [
+        `Language: write ${languageName} the way people in ${regionName} do, with their spelling.`,
+        `Prices are in their currency and times are ${regionName} time unless someone says otherwise.`,
+      ]
+    : [`Language: write in ${languageName}.`];
+  if (withExamples) {
+    parts.push(
+      "Only use slang the way your examples do; never add regional words you don't normally say.",
+    );
+  }
+  return parts.join(" ");
+}
+
+/**
+ * Build the static system message, identical per bot and mode so OpenAI can prompt-cache it;
+ * per-guild and per-call text goes in later messages. Fine-tune mode gets the trained line, input
+ * framing and GIF section only (a length rule or guide would lengthen its short replies). Persona
+ * and plain modes open with the bot's identity; persona adds the persona, caricature and <examples>
+ * rule. Then the length rule and markdown guide (USE_MARKDOWN_GUIDE=false drops it).
  * @param botName - The bot's Discord display name.
  * @param mode - Mode to build the prompt for.
  * @param p - Persona to describe; the loaded one by default.
@@ -414,6 +427,8 @@ export function getSystemPrompt(
       );
     }
   }
+  const locale = botLocale();
+  if (mode !== "finetune" && locale) sections.push(localeRule(locale, examples));
 
   // Name only the blocks this mode can send, so the model never looks for one that isn't there
   const blocks = ["<memory>", "<channel_history>", "<nicknames>"];
@@ -583,17 +598,11 @@ const EXAMPLE_CONTEXT_MAX_CHARS = 300;
 const EXAMPLE_BLOCK_MAX_CHARS = 8000;
 
 /**
- * Format example exchanges as an <examples> block. Like the style samples they are other
- * people's raw text, so the caller sends them as a quoted user message. Each exchange is
- * its context lines, then the clone's reply, separated by "---". A raw <@id> tag left in a
- * reply becomes "@someone", since a copied tag would ping a real person. Examples stop once
- * {@link EXAMPLE_BLOCK_MAX_CHARS} is reached.
- *
- * Once the bank picks up messages at boot, a reply can also be something the clone said
- * that is already in the prompt (a style sample, a thread turn, a channel history line);
- * such an example is skipped, so the same line isn't shown twice and weighted double. Both
- * sides are compared through {@link comparableLines}, and a burst counts as already shown
- * only when every one of its lines is.
+ * Format example exchanges as an <examples> block, sent as a quoted user message since they are
+ * other people's raw text. Each is its context lines then the clone's reply, separated by "---"; a
+ * raw <@id> tag in a reply becomes "@someone" so a copied tag cannot ping anyone. Stops at {@link
+ * EXAMPLE_BLOCK_MAX_CHARS}. An example whose reply lines are all in `shown` (compared via {@link
+ * comparableLines}) is skipped to avoid double weight.
  * @param examples - Exchanges picked for this reply.
  * @param cloneName - Name the replies are attributed to.
  * @param shown - The clone's messages already in the prompt, raw.

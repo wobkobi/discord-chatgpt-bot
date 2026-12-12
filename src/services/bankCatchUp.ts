@@ -311,14 +311,10 @@ let followTimer: NodeJS.Timeout | undefined;
 let followSince: number | undefined;
 
 /**
- * Note a server message from the clone and schedule a catch-up {@link FOLLOW_DELAY_MS} after
- * their latest one (at most {@link FOLLOW_MAX_WAIT_MS} after the first), so the bank learns
- * their new replies while the bot runs. A channel new to
- * the bank is followed from then on, read from {@link NEW_CHANNEL_LOOKBACK_MS} before the first
- * message seen there so their first reply has context. The timer is unref'd, so it never holds
- * the process open; a run cut short by a restart is covered by the boot run, except for a
- * channel noted since the last run, which is picked up next time the clone posts there. A run
- * that fails keeps its new channels for the next one.
+ * Note a clone's server message and schedule a catch-up {@link FOLLOW_DELAY_MS} after their latest
+ * (at most {@link FOLLOW_MAX_WAIT_MS} after the first). A channel new to the bank is followed from
+ * then on, read from {@link NEW_CHANNEL_LOOKBACK_MS} before the first message seen so their first
+ * reply has context. The timer is unref'd; a failed run keeps its new channels for the next one.
  * @param message - The clone's message.
  * @param client - Logged-in client.
  * @param openai - Client for the embeddings.

@@ -98,6 +98,11 @@ math rendering (`\[ … \]` → attached images), image/file support, and more.
     messages as style samples. The example bank is required: without it the bot stops at startup.
     See [Building a persona](#-building-a-persona).
   - `plain` - `OPENAI_MODEL` with neither.
+- **Locale**: `BOT_LOCALE` (a tag such as `en-NZ`) tells the model to write that region's spelling
+  and to use its currency and time zone, in persona and plain modes. It names the region instead of
+  listing local slang, since a word list makes the model drop those words into every reply; in
+  persona mode slang still comes only from the examples. The persona builder spells its drafted
+  description for the same locale. Unset leaves the model's default, usually American spelling.
 - **Memory**: Each exchange is saved per user (encrypted, capped at 4,000 characters) and shown to
   the model as dated notes, kept separate per server, DM and `/ask`. Threads reset after 10
   messages.
@@ -142,8 +147,10 @@ A persona is built from a person's real Discord messages.
    ```
 
    This writes `persona-examples.json` and `persona.draft.json`, and prints five sample exchanges so
-   you can check the grouping. It needs `OPENAI_API_KEY` in `.env`. Embedding a few thousand
-   exchanges costs a few cents.
+   you can check the grouping. The description quotes only phrases the person used on at least 3
+   different days and far more than the rest of the group; one-off jokes stay in the example bank.
+   Any quote in the draft they said fewer than 3 times is printed and listed in its `comment`. It
+   needs `OPENAI_API_KEY` in `.env`. Embedding a few thousand exchanges costs a few cents.
 
 3. Review and edit `persona.draft.json`, then save it as `persona.json`. Copy both files into the
    bot's `data/` folder and set `BOT_MODE=persona`.

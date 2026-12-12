@@ -238,27 +238,15 @@ export function userLabel(name: string): string {
 const MIN_MENTION_PREFIX = 3;
 
 /**
- * Turn "@Name" in a reply back into a real `<@id>` mention, the reverse of
- * {@link resolveMentions}. The model sees people as "@Name" and writes them that way, which
- * Discord shows as plain text.
- *
- * Each name also matches by its leading words, because the model drops decorations: it
- * writes "@vin diesel 🦑" for "vin diesel 🦑 💜ㄷᗝᑌ". A shortened form under
- * {@link MIN_MENTION_PREFIX} characters is ignored. A form that is someone's whole name goes
- * to them even if it also starts a longer name ("@Sam" is Sam, not Sam Lee); any other form
- * that fits two people is ambiguous and stays plain text.
- * Longer forms are tried first, so "@Sam Lee" wins over "@Sam". A match must end at
- * whitespace, punctuation or the end of the text, so "@Samuel" never links "Sam", and the
- * "@" must start the text or follow whitespace or opening punctuation, so an email address
- * or a URL such as tiktok.com/@sam is left alone. Matching ignores case. Names that read as
- * "@everyone" or "@here" are never linked.
- *
- * Each person is linked once: later mentions of the same ID stay plain text, so a user
- * cannot make the bot ping someone over and over in one reply. Pass the same `linked` set
- * across calls to keep that rule over several pieces of one reply.
+ * Turn "@Name" in a reply back into a real `<@id>` mention, the reverse of {@link resolveMentions}.
+ * A name also matches by its leading words, since the model drops decorations; forms under
+ * {@link MIN_MENTION_PREFIX} characters are ignored. A whole name beats a longer one it starts
+ * ("@Sam" is Sam, not Sam Lee); forms fitting two people stay plain text. Longest first,
+ * case-insensitive, word boundaries, never links "@everyone" or "@here".
  * @param text - Reply text, without code (callers skip code spans).
  * @param people - Names each user ID can go by: display name, username and so on.
- * @param linked - IDs already linked in this reply; updated in place.
+ * @param linked - IDs already linked in this reply, each person at most once so a user cannot make
+ *   the bot ping repeatedly; pass the same set across pieces of one reply. Updated in place.
  * @returns The text with recognised names linked.
  */
 export function linkMentions(
@@ -304,15 +292,11 @@ export function linkMentions(
 }
 
 /**
- * Bring a stored memory entry to the current shape. Entries written before roles were
- * stored hold only `{timestamp, content}`, with the speaker encoded as a prefix:
- * "Name said: ..." for the user, "Replied: ..." for the bot, and "🔖 ..." for a thread
- * summary. A summary repeats lines that are already in memory, so it is dropped, and so is a
- * "Replied: ⚠️ ..." entry, which is a stored OpenAI failure notice rather than a reply.
- *
- * The name before " said: " is capped and may not contain a colon or newline (Discord
- * usernames cannot contain a colon), so a message that merely contains "said:" later on is
- * not split. Unrecognised legacy content keeps no role and renders without a speaker.
+ * Bring a stored memory entry to the current shape. Legacy entries hold only `{timestamp, content}`
+ * with the speaker as a prefix: "Name said: ..." (user), "Replied: ..." (bot), "🔖 ..." (thread
+ * summary). Summaries and failure notices are dropped. The name before " said: " is capped and
+ * cannot contain a colon or newline, so a later "said:" in a message is not split. Unrecognised
+ * content keeps no role.
  * @param entry - Entry as loaded from disk.
  * @returns The entry with role and name filled in, or null for a legacy summary or error notice.
  */
@@ -370,15 +354,11 @@ export function migrateMemoryEntries(
 }
 
 /**
- * Render long-term memory as one quoted block for a user message.
- *
- * Filtering, in order: legacy summaries are dropped; entries from another scope are hidden
- * (a DM fact never surfaces in a guild), while legacy entries with no scope show everywhere;
- * entries already in the current thread or in channel history are skipped so the model does
- * not see a turn twice.
- * Current entries are matched by message ID. Legacy entries carry no ID, so anything stored
- * at or after the thread's oldest message is assumed to belong to it - the save timestamp
- * always follows the message it records.
+ * Render long-term memory as one quoted block for a user message. Legacy summaries are dropped,
+ * entries from another scope are hidden (legacy entries with no scope show everywhere), and entries
+ * already in the current thread or channel history are skipped. Current entries match by message
+ * ID; legacy ones carry none, so anything saved at or after the thread's oldest message is assumed
+ * to belong to it (the save timestamp follows the message it records).
  * @param entries - Memory entries, oldest first.
  * @param options - Speaker name, scope, current thread IDs, cap and zone.
  * @returns The `<memory>` block, or null when no lines survive.
@@ -535,16 +515,11 @@ const SLOT_CLOSE = "\uE001";
 const DASH = "(?:—|(?<!\\d)–|–(?!\\d))";
 
 /**
- * Bend a persona-mode reply toward how the clone types. The model drifts back to tidy
- * assistant punctuation however good the examples are, so a few habits are enforced here.
- * Code, URLs and Discord tokens are swapped for placeholders first, so the line rules see
- * real line starts and ends rather than the edges of a code span, and nothing inside them
- * changes.
- * - stripDashes: a dash is dropped at the start or end of a line or after punctuation, and
- *   becomes ", " elsewhere.
- * - stripTrailingPeriod: one full stop at the end of a line is removed; "..." stays.
- * - lowercase: all remaining text is lowercased. Mentions still link, since linkMentions
- *   ignores case.
+ * Bend a persona-mode reply toward how the clone types; the model drifts back to tidy punctuation.
+ * Code, URLs and Discord tokens are placeholdered first so line rules see real line edges.
+ * - stripDashes: drop a dash at a line edge or after punctuation, else ", ".
+ * - stripTrailingPeriod: remove one trailing full stop per line ("..." stays).
+ * - lowercase: lowercase the rest (mentions still link, as linkMentions ignores case).
  * @param text - The whole reply, code included.
  * @param rules - The persona's rules; undefined leaves the text unchanged.
  * @returns The adjusted text.

@@ -5,6 +5,7 @@
 
 import { getBotMode } from "@/config/botMode";
 import { loadGuildConfigs } from "@/config/index";
+import { botLocale } from "@/config/locale";
 import { handleNewMessage, run } from "@/controllers/messageController";
 import { catchUpExampleBank } from "@/services/bankCatchUp";
 import { cloneUserId, personaExamplesFile } from "@/services/characterService";
@@ -41,6 +42,7 @@ const BOT_TOKEN = getRequired("BOT_TOKEN");
 // persona with no example bank stops the bot here rather than failing every message after
 // it reports ready
 logger.info(`🎭 Bot mode: ${getBotMode()}`);
+logger.info(`🌏 Locale: ${botLocale() ?? "model default"}`);
 if (getBotMode() === "finetune") getRequired("FINE_TUNED_MODEL_NAME");
 if (getBotMode() === "persona") requireExampleBank(personaExamplesFile);
 const __filename = fileURLToPath(import.meta.url);

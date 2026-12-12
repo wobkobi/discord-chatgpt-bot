@@ -99,11 +99,9 @@ const keyLocks = new Map<string, Promise<void>>();
 
 /**
  * Run `fn` only after every earlier call with the same key has settled, so read-modify-write
- * sequences and file writes on one key never interleave. Calls with different keys run
- * concurrently. Not re-entrant: `fn` must never await another `withKeyLock` on its own key,
- * or it waits on itself forever.
- * The map entry is removed once the last queued call settles, so keys seen once (every
- * user ID, every context file) do not accumulate for the life of the process.
+ * sequences on one key never interleave; different keys run concurrently. Not re-entrant: `fn` must
+ * not await another `withKeyLock` on its own key, or it waits on itself forever. The map entry is
+ * removed once the last queued call settles, so keys seen once do not accumulate.
  * @param key - Queue name; namespace it (e.g. `user:<id>`, `file:<path>`) so unrelated
  *   callers never share a queue.
  * @param fn - Work to run exclusively for this key.
@@ -163,14 +161,11 @@ function isUnreadableContents(err: unknown): boolean {
 }
 
 /**
- * Generic load and decrypt of JSON-serialised data. A missing file yields the fallback. A
- * read failure (permissions, a busy file, a disk error) is logged and rethrown, because a
- * caller that got the fallback would append to an empty value and its next save would
- * rename over the real file.
- * A file whose contents cannot be decrypted or parsed (see {@link isUnreadableContents}) is
- * renamed aside as `.corrupt-<timestamp>` rather than deleted, and the fallback returned:
- * retrying it can never succeed, and rethrowing would block that context or user for good.
- * A key mismatch is the likeliest cause, so restoring the old key can still recover it.
+ * Load and decrypt JSON-serialised data. A missing file yields the fallback. A read failure is
+ * logged and rethrown: given the fallback, a caller would append to an empty value and its next
+ * save would rename over the real file. An undecryptable or unparseable file (see {@link
+ * isUnreadableContents}) is renamed aside as `.corrupt-<timestamp>` and the fallback returned,
+ * since retrying never succeeds and rethrowing would block that context for good.
  * @param baseDir - The base directory for storage.
  * @param id - Identifier used as the filename (without extension).
  * @param fallback - Value to return if the file does not exist or was set aside.

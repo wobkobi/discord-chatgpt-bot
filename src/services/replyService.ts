@@ -267,16 +267,11 @@ export const KNOWN_FAILURES: ReadonlyArray<{
 ];
 
 /**
- * Matches LaTeX in a reply: fenced blocks explicitly tagged `latex` or `tex`, `\[...\]`,
- * `\(...\)` and `$$...$$`. Capture groups 1-4 map to those forms in that order.
- *
- * Untagged fences (and ```js etc.) are deliberately excluded: the markdown guide tells the
- * model to write code in fenced blocks, and treating every fence as maths would strip the
- * code from the reply and feed it to the renderer.
- *
- * The regex is global, so use it only with `.replace` and `.matchAll`, which reset
- * `lastIndex` and are safe to share. Never call `.test` or `.exec` on it, as they carry
- * `lastIndex` state between calls.
+ * Matches LaTeX in a reply: fenced blocks tagged `latex` or `tex`, `\[...\]`, `\(...\)` and
+ * `$$...$$` (capture groups 1-4, in that order). Untagged fences are excluded on purpose: the
+ * markdown guide has the model write code in fences, and treating them as maths would strip code.
+ * The regex is global, so use it only with `.replace` and `.matchAll`; `.test` and `.exec` carry
+ * `lastIndex` state.
  */
 export const FORMULA_RE =
   /```(?:latex|tex)\s+([\s\S]+?)\s*```|\\\[(.+?)\\\]|\\\((.+?)\\\)|\$\$([\s\S]+?)\$\$/gs;
@@ -516,20 +511,18 @@ export function exampleQuery(
 }
 
 /**
- * Generate an AI reply given the conversation context and extracted inputs.
- *
- * Message order: the static system message (identical on every call, so it is the cached
- * prefix), the per-guild emote roster, the dynamic system message (time, interjection),
- * then in persona mode the retrieved examples and style samples, then memory and channel
- * history as quoted user messages, then the thread.
- * Both system prompts follow the bot mode; when a missing fine-tune forces the base model,
- * they are rebuilt for {@link getFineTuneFallbackMode}.
+ * Generate an AI reply given the conversation context and extracted inputs. Message order: static
+ * system message (the cached prefix), per-guild emote roster, dynamic system message (time,
+ * interjection), in persona mode the examples and style samples, then memory and channel history as
+ * quoted user messages, then the thread. Prompts are rebuilt for {@link getFineTuneFallbackMode}
+ * when a missing fine-tune forces the base model.
  * @param convoHistory - Map of message IDs to ChatMessage for the current thread.
  * @param currentId - Discord message ID of the latest user message.
  * @param openai - Initialised OpenAI client instance.
  * @param userId - Discord user ID, used for memory selection and as the OpenAI user tag.
  * @param options - Bot name, memory scope, channel history, inputs, emotes and interjection flag.
- * @returns Promise resolving to the reply text, any maths images, and whether the completion failed.
+ * @returns Promise resolving to the reply text, any maths images, and whether the completion
+ *   failed.
  */
 export async function generateReply(
   convoHistory: Map<string, ChatMessage>,
