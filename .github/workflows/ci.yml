@@ -35,13 +35,13 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # The check variants, not `npm run lint`/`format`: those fix in place, so
-      # a fixable error or formatting slip would pass CI without being committed.
+      # Not `npm run lint`/`format`: those fix in place, so a fixable error or
+      # formatting slip would pass CI without being committed.
       - name: Run linter
-        run: npm run lint:check
+        run: npx eslint --max-warnings=0 "{src,scripts}/**/*.{js,ts}"
 
       - name: Check formatting
-        run: npm run format:check
+        run: npx prettier --check "**/*.{js,mjs,cjs,ts,md,json,yml,yaml}"
 
       # Dependabot pull requests are built too, and auto-merge queues patch and
       # minor bumps, so this is the signal that a bump still compiles.

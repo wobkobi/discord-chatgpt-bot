@@ -44,7 +44,8 @@ export interface SendPayload {
 /**
  * Work out the fence state at the end of a piece of text.
  * @param text - Text to scan line by line.
- * @param openFence - Opening fence line (three backticks plus an optional language tag) in effect before the text, or null.
+ * @param openFence - Opening fence line (three backticks plus an optional language tag) in effect
+ *   before the text, or null.
  * @returns The opening fence still in effect after the text, or null when outside a block.
  */
 function fenceStateAfter(text: string, openFence: string | null): string | null {
@@ -199,13 +200,10 @@ async function sendWithStickerFallback(
 }
 
 /**
- * Send a reply through caller-supplied senders: the first payload via `first`, the rest via
- * `rest`, in order.
- *
- * Only a failure on the first payload is thrown, since then the user has seen nothing and
- * the caller should report the error. Once the first message is out, a failed follow-up is
- * logged and sending stops: the messages already sent are returned so the caller can record
- * the reply and map their IDs, rather than answering a half-delivered reply with an error.
+ * Send a reply through caller-supplied senders: the first payload via `first`, the rest via `rest`.
+ * Only a first-payload failure is thrown, since the user has then seen nothing. After that a failed
+ * follow-up is logged and sending stops, and the messages already sent are returned so the caller
+ * can record the reply and map their IDs instead of answering a half-delivered reply with an error.
  * @param text - Full reply text.
  * @param files - Files to attach.
  * @param first - Sends the first payload (a reply, or an interaction's editReply).

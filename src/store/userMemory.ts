@@ -21,8 +21,8 @@ export function initialiseUserMemory(): void {
 }
 
 /**
- * Appends a new memory entry for a user, trims to the size cap, updates the cache, and persists to disk.
- * The whole load-append-save runs under a per-user lock: without it, two calls for an
+ * Appends a new memory entry for a user, trims to the size cap, updates the cache, and persists to
+ * disk. The whole load-append-save runs under a per-user lock: without it, two calls for an
  * uncached user both load the same file and the second save drops the first entry.
  * @param userId - Discord user ID for whom to store the memory entry.
  * @param entry - The memory entry to append, containing timestamp and content.
@@ -43,12 +43,11 @@ export async function updateUserMemory(userId: string, entry: GeneralMemoryEntry
 }
 
 /**
- * Rewrite every user memory file still holding legacy "Name said: " / "Replied: " entries in
- * the structured format (see {@link migrateMemoryEntries}). Files already structured are read
- * but not written, so later runs cost one decrypt per file. Each file is handled under the
- * same per-user lock as {@link updateUserMemory}, so it is safe while messages are arriving,
- * and a cached copy is replaced with the migrated one. A file that fails to load or save is
- * logged and skipped; the renderer still understands legacy entries, so nothing is lost.
+ * Rewrite every user memory file still holding legacy "Name said: " / "Replied: " entries in the
+ * structured format (see {@link migrateMemoryEntries}); structured files are not written. Each file
+ * runs under the same per-user lock as {@link updateUserMemory}, so it is safe while messages
+ * arrive, and a cached copy is replaced. A failed file is logged and skipped; the renderer still
+ * reads legacy entries.
  * @param dir - Folder of user memory files; defaults to the live data folder.
  * @returns Counts of files converted and files that failed.
  */

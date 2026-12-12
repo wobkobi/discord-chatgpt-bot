@@ -175,6 +175,14 @@ export function requireExampleBank(file: string): ExampleBank {
 }
 
 /**
+ * The bank this process has loaded, without loading one.
+ * @returns The bank, or null before the first {@link requireExampleBank}.
+ */
+export function activeExampleBank(): ExampleBank | null {
+  return active;
+}
+
+/**
  * Replace the cached bank, so the smoke test can run persona mode without a file.
  * @param bank - Bank to use, or null to load from disk again on next use.
  */

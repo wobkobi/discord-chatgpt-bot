@@ -1,0 +1,428 @@
+// src/utils/dceExchanges.ts
+// Turns DiscordChatExporter JSON exports into example exchanges for one person: what others
+// said, then what that person said back. The builder runs it on exports, and the bot on
+// messages fetched since the export, so both make examples the same way. Pure, so the smoke
+// test runs it on a fixture.
+
+import type { ExampleExchange, ExampleLine } from "@/types/exampleBank";
+
+/** The parts of a DiscordChatExporter message this reads. */
+export interface DceMessage {
+  id: string;
+  type: string;
+  timestamp: string;
+  content: string;
+  author: { id: string; name: string; nickname?: string; isBot?: boolean };
+  mentions?: Array<{ id: string; name: string; nickname?: string }>;
+  reference?: { messageId?: string | null } | null;
+}
+
+/** One exported channel. */
+export interface DceExport {
+  channel?: { id?: string; name?: string };
+  messages: DceMessage[];
+}
+
+/** A built exchange with the time of its reply, for recency ordering. */
+export interface TimedExchange extends ExampleExchange {
+  at: number;
+}
+
+export interface ExchangeOptions {
+  /** Gap below which the person's consecutive messages count as one burst. */
+  burstGapMs: number;
+  /** How far back preceding messages still count as context. */
+  contextWindowMs: number;
+  /** Preceding messages kept as context when the burst is not a Discord reply. */
+  maxContext: number;
+  /** Longest context line kept. */
+  maxContextChars: number;
+  minReplyChars: number;
+  maxReplyChars: number;
+}
+
+export const DEFAULT_EXCHANGE_OPTIONS: ExchangeOptions = {
+  burstGapMs: 60_000,
+  contextWindowMs: 10 * 60_000,
+  maxContext: 3,
+  maxContextChars: 300,
+  minReplyChars: 2,
+  maxReplyChars: 600,
+};
+
+/** Message types that carry chat; joins, pins, boosts and the like are skipped. */
+export const CHAT_TYPES: ReadonlySet<string> = new Set(["Default", "Reply"]);
+
+const URL_RE = /https?:\/\/\S+/g;
+
+/**
+ * A link-fixing bot's repost: it deletes the original and posts `from @Name`, a blank line,
+ * then the message with its links rewritten. Group 1 is the sharer's display name, group 2
+ * the message.
+ */
+const RELAY_RE = /^from @([^\n]+)\n+([\s\S]+)$/;
+
+/**
+ * Name a person goes by in the export: server nickname, else username. Used only to match
+ * names typed by hand or by bots; exchanges name people by username, which nickname changes
+ * don't touch.
+ * @param who - Author or mention record.
+ * @param who.name - Username.
+ * @param who.nickname - Server nickname, when set.
+ * @returns The name.
+ */
+function displayName(who: { name: string; nickname?: string }): string {
+  return who.nickname?.trim() || who.name;
+}
+
+/**
+ * Make message text read the way the bot sees chat: user mentions become "@username", custom emotes
+ * become :name: shortcodes, and channel and role tags become "#channel" and "@role". The export
+ * writes "@nickname" using today's nicknames; these are swapped for usernames longest first so a
+ * nickname that prefixes another can't clip it. A raw <@id> tag not in the mention list becomes
+ * "@someone" so a copied tag cannot ping anyone.
+ * @param message - The exported message.
+ * @returns Cleaned, trimmed text.
+ */
+export function cleanContent(message: DceMessage): string {
+  const mentions = message.mentions ?? [];
+  const names = new Map(mentions.map((m) => [m.id, m.name]));
+  let text = message.content;
+  for (const m of [...mentions].sort((a, b) => displayName(b).length - displayName(a).length)) {
+    const shown = displayName(m);
+    if (shown !== m.name) text = text.split(`@${shown}`).join(`@${m.name}`);
+  }
+  return text
+    .replace(/<@!?(\d+)>/g, (_, id: string) => `@${names.get(id) ?? "someone"}`)
+    .replace(/<a?:(\w+):\d+>/g, ":$1:")
+    .replace(/<#\d+>/g, "#channel")
+    .replace(/<@&\d+>/g, "@role")
+    .trim();
+}
+
+/**
+ * Keep only the fields this module reads. Attachments, embeds and reactions make up most of an
+ * export's size, so dropping them keeps a 400k-message channel within a normal heap.
+ * @param raw - One message as exported.
+ * @returns The slimmed message.
+ */
+function slimMessage(raw: DceMessage): DceMessage {
+  return {
+    id: raw.id,
+    type: raw.type,
+    timestamp: raw.timestamp,
+    content: raw.content,
+    author: {
+      id: raw.author.id,
+      name: raw.author.name,
+      nickname: raw.author.nickname,
+      isBot: raw.author.isBot,
+    },
+    mentions: raw.mentions?.map((m) => ({ id: m.id, name: m.name, nickname: m.nickname })),
+    reference: raw.reference?.messageId ? { messageId: raw.reference.messageId } : null,
+  };
+}
+
+/**
+ * Incremental reader for one DiscordChatExporter JSON file, fed as text chunks. A busy channel's
+ * export passes 1 GB, beyond V8's longest string (~512M chars), so JSON.parse can't take it whole.
+ * It tracks depth and string state per character (strings are skipped whole, so braces in text
+ * never count) and parses each object directly inside the root "messages" array, plus the root
+ * "channel" object, on its own. Other root keys are skipped.
+ */
+export class DceExportParser {
+  private readonly messages: DceMessage[] = [];
+  private depth = 0;
+  private inString = false;
+  private escaped = false;
+  /** Text of the string being read, kept only at depth 1 where it may be a root key. */
+  private keyText: string | null = null;
+  private lastKey = "";
+  private inMessages = false;
+  /** Text of the message object being cut out; null between messages. */
+  private pending: string | null = null;
+  private seenMessages = false;
+  /** Text of the root "channel" object while it is being read. */
+  private channelText: string | null = null;
+  private channel: DceExport["channel"];
+
+  /**
+   * Feed the next piece of the file.
+   * @param chunk - Text that continues from the previous chunk.
+   */
+  push(chunk: string): void {
+    let start = 0;
+    for (let i = 0; i < chunk.length; i++) {
+      const c = chunk.charCodeAt(i);
+      if (this.inString) {
+        if (this.escaped) this.escaped = false;
+        else if (c === 0x5c) this.escaped = true;
+        else if (c === 0x22) {
+          this.inString = false;
+          if (this.keyText !== null) {
+            this.keyText += chunk.slice(start, i);
+            this.lastKey = this.keyText;
+            this.keyText = null;
+          }
+        }
+        continue;
+      }
+      if (c === 0x22) {
+        this.inString = true;
+        if (this.depth === 1) {
+          this.keyText = "";
+          start = i + 1;
+        }
+      } else if (c === 0x7b || c === 0x5b) {
+        // { or [
+        if (this.depth === 1 && c === 0x5b && this.lastKey === "messages") {
+          this.inMessages = true;
+          this.seenMessages = true;
+        } else if (this.depth === 1 && c === 0x7b && this.lastKey === "channel") {
+          this.channelText = "";
+          start = i;
+        } else if (this.inMessages && this.depth === 2 && c === 0x7b) {
+          this.pending = "";
+          start = i;
+        }
+        this.depth++;
+      } else if (c === 0x7d || c === 0x5d) {
+        // } or ]
+        this.depth--;
+        if (this.pending !== null && this.depth === 2) {
+          const text = this.pending + chunk.slice(start, i + 1);
+          this.pending = null;
+          this.messages.push(slimMessage(JSON.parse(text) as DceMessage));
+        } else if (this.channelText !== null && this.depth === 1) {
+          const raw = JSON.parse(this.channelText + chunk.slice(start, i + 1)) as {
+            id?: unknown;
+            name?: unknown;
+          };
+          this.channelText = null;
+          this.channel = {
+            id: typeof raw.id === "string" ? raw.id : undefined,
+            name: typeof raw.name === "string" ? raw.name : undefined,
+          };
+        } else if (this.inMessages && this.depth === 1) {
+          this.inMessages = false;
+        }
+      }
+    }
+    if (this.channelText !== null) this.channelText += chunk.slice(start);
+    if (this.pending !== null) this.pending += chunk.slice(start);
+    if (this.keyText !== null) this.keyText += chunk.slice(start);
+  }
+
+  /**
+   * Finish reading.
+   * @returns The export's messages.
+   * @throws {Error} When the input had no messages array or ended partway through.
+   */
+  finish(): DceExport {
+    if (!this.seenMessages) throw new Error("not a DiscordChatExporter export (no messages)");
+    if (this.depth !== 0 || this.inString) throw new Error("export ends partway through");
+    return { channel: this.channel, messages: this.messages };
+  }
+}
+
+/**
+ * Find the person's user ID from an ID or a name. A name matches a username or nickname,
+ * ignoring case, and must point at exactly one ID.
+ * @param exports - Parsed export files.
+ * @param who - User ID or name.
+ * @returns The ID and the name to attribute replies to (their username).
+ * @throws {Error} When nobody matches, or a name matches several people.
+ */
+export function resolveTarget(exports: DceExport[], who: string): { id: string; name: string } {
+  const byId = new Map<string, { username: string; names: Set<string> }>();
+  for (const { author } of exports.flatMap((e) => e.messages)) {
+    const entry = byId.get(author.id) ?? { username: author.name, names: new Set<string>() };
+    entry.names.add(author.name.toLowerCase());
+    entry.names.add(displayName(author).toLowerCase());
+    byId.set(author.id, entry);
+  }
+  const wanted = who.trim().toLowerCase();
+  const ids = byId.has(who.trim())
+    ? [who.trim()]
+    : [...byId].filter(([, entry]) => entry.names.has(wanted)).map(([id]) => id);
+  if (ids.length === 0) throw new Error(`Nobody called "${who}" posts in the export`);
+  if (ids.length > 1) {
+    throw new Error(
+      `"${who}" matches several people (${ids.join(", ")}); pass the user ID instead`,
+    );
+  }
+  const id = ids[0]!;
+  return { id, name: byId.get(id)!.username };
+}
+
+/**
+ * Build the person's exchanges from one channel. Messages of theirs under `burstGapMs` apart form
+ * one reply, joined with newlines. Context is the message the burst replied to, else up to
+ * `maxContext` messages from others just before it, within `contextWindowMs` and after their own
+ * previous message. Bot messages count only when the burst replies to one; a link bot's repost
+ * marked `from @Name` counts as that person's. Empty, link-only or over-limit bursts are dropped.
+ * @param channel - One parsed export file.
+ * @param targetId - The person's user ID.
+ * @param options - Grouping and filter limits.
+ * @returns Exchanges in channel order.
+ */
+export function buildExchanges(
+  channel: DceExport,
+  targetId: string,
+  options: ExchangeOptions = DEFAULT_EXCHANGE_OPTIONS,
+): TimedExchange[] {
+  const people = new Map<string, DceMessage["author"]>();
+  for (const m of channel.messages) {
+    if (m.author.isBot) continue;
+    people.set(m.author.name.toLowerCase(), m.author);
+    people.set(displayName(m.author).toLowerCase(), m.author);
+  }
+  const messages = channel.messages
+    .filter((m) => CHAT_TYPES.has(m.type))
+    .map((m) => {
+      const text = cleanContent(m);
+      const relay = m.author.isBot ? RELAY_RE.exec(text) : null;
+      if (!relay) return { ...m, at: Date.parse(m.timestamp), text };
+      // A name no current member uses (renamed since, or left) still reads as a person
+      const name = relay[1]!.trim();
+      const author = people.get(name.toLowerCase()) ?? { id: `relay:${name}`, name, isBot: false };
+      return { ...m, author, at: Date.parse(m.timestamp), text: relay[2]!.trim() };
+    })
+    .sort((a, b) => a.at - b.at);
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  // Capped to what the bot shows (EXAMPLE_CONTEXT_MAX_CHARS in characterService), so the
+  // embedding matches the text the model sees
+  const line = (m: (typeof messages)[number]): ExampleLine => ({
+    name: m.author.name,
+    text: m.text.slice(0, options.maxContextChars),
+  });
+
+  const out: TimedExchange[] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const first = messages[i]!;
+    if (first.author.id !== targetId) {
+      i++;
+      continue;
+    }
+    const burst = [first];
+    while (
+      i + burst.length < messages.length &&
+      messages[i + burst.length]!.author.id === targetId &&
+      messages[i + burst.length]!.at - burst[burst.length - 1]!.at < options.burstGapMs
+    ) {
+      burst.push(messages[i + burst.length]!);
+    }
+
+    let context: ExampleLine[] = [];
+    const replied = first.reference?.messageId ? byId.get(first.reference.messageId) : undefined;
+    if (replied && replied.author.id !== targetId && replied.text) {
+      context = [line(replied)];
+    } else {
+      for (let j = i - 1; j >= 0 && context.length < options.maxContext; j--) {
+        const prev = messages[j]!;
+        if (prev.author.id === targetId || first.at - prev.at > options.contextWindowMs) break;
+        if (prev.text && !prev.author.isBot) context.unshift(line(prev));
+      }
+    }
+
+    const reply = burst
+      .map((m) => m.text)
+      .filter(Boolean)
+      .join("\n");
+    const withoutLinks = reply.replace(URL_RE, "").trim();
+    if (
+      withoutLinks.length >= options.minReplyChars &&
+      reply.length <= options.maxReplyChars &&
+      !first.author.isBot
+    ) {
+      out.push({ context, reply, at: burst[burst.length - 1]!.at });
+    }
+    i += burst.length;
+  }
+  return out;
+}
+
+/**
+ * Build exchanges across every channel, drop exact duplicate replies (keeping the newest),
+ * and keep the `max` most recent.
+ * @param exports - Parsed export files.
+ * @param targetId - The person's user ID.
+ * @param max - Most exchanges to keep.
+ * @param options - Grouping and filter limits.
+ * @returns Exchanges, newest first.
+ */
+export function collectExchanges(
+  exports: DceExport[],
+  targetId: string,
+  max: number,
+  options: ExchangeOptions = DEFAULT_EXCHANGE_OPTIONS,
+): TimedExchange[] {
+  const all = exports
+    .flatMap((e) => buildExchanges(e, targetId, options))
+    .sort((a, b) => b.at - a.at);
+  const seen = new Set<string>();
+  const unique = all.filter((ex) => {
+    const key = ex.reply.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return unique.slice(0, max);
+}
+
+/**
+ * The latest of some message IDs. Snowflakes grow with time but exceed 2^53, so they are
+ * compared as BigInts; comparing them as strings breaks when lengths differ.
+ * @param ids - Message IDs.
+ * @returns The newest ID, or undefined for none.
+ */
+export function newestId(ids: Iterable<string>): string | undefined {
+  let best: string | undefined;
+  for (const id of ids) if (best === undefined || BigInt(id) > BigInt(best)) best = id;
+  return best;
+}
+
+/**
+ * The text embedded for one exchange, in the same "Name: text" shape as the reply-time query.
+ * @param exchange - The exchange.
+ * @param cloneName - Name the reply is attributed to.
+ * @returns The text.
+ */
+export function exchangeText(exchange: ExampleExchange, cloneName: string): string {
+  return [
+    ...exchange.context.map((l) => `${l.name}: ${l.text}`),
+    `${cloneName}: ${exchange.reply}`,
+  ].join("\n");
+}
+
+/** Typing habits measured over the person's replies, used to suggest styleRules. */
+export interface TypingStats {
+  lines: number;
+  /** Share of lines with letters that have no capital letter. */
+  lowercase: number;
+  /** Share of lines ending in a single full stop. */
+  trailingPeriod: number;
+  /** Share of lines with an em or en dash. */
+  dashes: number;
+  medianReplyChars: number;
+}
+
+/**
+ * Measure typing habits over the replies.
+ * @param exchanges - The person's exchanges.
+ * @returns The shares and median reply length.
+ */
+export function typingStats(exchanges: readonly ExampleExchange[]): TypingStats {
+  const lines = exchanges.flatMap((ex) => ex.reply.split("\n")).filter((l) => /\p{L}/u.test(l));
+  const share = (test: (l: string) => boolean): number =>
+    lines.length ? lines.filter(test).length / lines.length : 0;
+  const lengths = exchanges.map((ex) => ex.reply.length).sort((a, b) => a - b);
+  return {
+    lines: lines.length,
+    lowercase: share((l) => l.replace(URL_RE, "") === l.replace(URL_RE, "").toLowerCase()),
+    trailingPeriod: share((l) => /(?<!\.)\.\s*$/.test(l)),
+    dashes: share((l) => /[–—]/.test(l)),
+    medianReplyChars: lengths[Math.floor(lengths.length / 2)] ?? 0,
+  };
+}

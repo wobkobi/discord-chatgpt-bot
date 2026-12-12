@@ -5,10 +5,13 @@
 
 import { getBotMode } from "@/config/botMode";
 import { loadGuildConfigs } from "@/config/index";
+import { botLocale } from "@/config/locale";
 import { handleNewMessage, run } from "@/controllers/messageController";
-import { personaExamplesFile } from "@/services/characterService";
+import { catchUpExampleBank } from "@/services/bankCatchUp";
+import { cloneUserId, personaExamplesFile } from "@/services/characterService";
 import { requireExampleBank } from "@/services/exampleBank";
 import { getOpenAIClient } from "@/services/openaiClient";
+import { notePeople, sightingOf } from "@/services/peopleService";
 import { initialiseCloneMemory } from "@/store/cloneMemory";
 import { initialiseUserMemory, migrateUserMemoryFiles } from "@/store/userMemory";
 import { isBotReady, markBotReady } from "@/utils/botState";
@@ -39,6 +42,7 @@ const BOT_TOKEN = getRequired("BOT_TOKEN");
 // persona with no example bank stops the bot here rather than failing every message after
 // it reports ready
 logger.info(`🎭 Bot mode: ${getBotMode()}`);
+logger.info(`🌏 Locale: ${botLocale() ?? "model default"}`);
 if (getBotMode() === "finetune") getRequired("FINE_TUNED_MODEL_NAME");
 if (getBotMode() === "persona") requireExampleBank(personaExamplesFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -160,6 +164,23 @@ void (async () => {
     messageHandler = handleNewMessage(openai, client);
     logger.info("🔄 Message handler initialised.");
 
+    if (getBotMode() === "persona" && cloneUserId) {
+      // Background, not awaited: replies use the bank as built until the caught-up one swaps in
+      void catchUpExampleBank(client, openai, cloneUserId, personaExamplesFile).catch(
+        (err: unknown) => {
+          logger.warn("[index] Could not add new messages to the example bank:", err);
+        },
+      );
+    }
+    // Seed the people list with whoever is cached at login. Without the privileged GuildMembers
+    // intent that is only a few people; the rest are added as they post or get mentioned.
+    notePeople(
+      [...client.guilds.cache.values()].flatMap((guild) =>
+        [...guild.members.cache.values()]
+          .filter((member) => !member.user.bot)
+          .map((member) => sightingOf(member.user, member)),
+      ),
+    );
     try {
       await registerGlobalCommands();
       initialiseUserMemory();

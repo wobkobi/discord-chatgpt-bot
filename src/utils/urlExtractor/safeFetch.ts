@@ -10,12 +10,11 @@ import { Agent, fetch as undiciFetch, type Response } from "undici";
 const MAX_REDIRECTS = 3;
 
 /**
- * IPv4 ranges that must never be fetched: "this network", RFC 1918 private space, CGNAT
- * (100.64/10, which cloud metadata services such as Alibaba's 100.100.100.200 sit in),
- * loopback, link-local (169.254/16 holds the AWS/GCP/Azure metadata endpoint), IETF
- * protocol and documentation blocks, the 6to4 relay anycast block, the benchmarking range
- * (198.18/15), multicast (224/4) and the reserved 240/4 block, which also covers the
- * 255.255.255.255 broadcast address.
+ * IPv4 ranges that must never be fetched: "this network", RFC 1918 private space, CGNAT (100.64/10,
+ * home to cloud metadata such as Alibaba's 100.100.100.200), loopback, link-local (169.254/16 holds
+ * the AWS/GCP/Azure metadata endpoint), IETF protocol and documentation blocks, 6to4 relay anycast,
+ * benchmarking (198.18/15), multicast (224/4) and reserved 240/4 (includes 255.255.255.255
+ * broadcast).
  */
 const V4_BLOCKED: ReadonlyArray<[string, number]> = [
   ["0.0.0.0", 8],
@@ -36,13 +35,11 @@ const V4_BLOCKED: ReadonlyArray<[string, number]> = [
 ];
 
 /**
- * IPv6 ranges blocked outright: the IPv4-compatible block ::/96 (which also holds :: and
- * ::1), discard-only 100::/64, the local-use NAT64 prefix 64:ff9b:1::/48 (its embedded
- * address is operator-defined, so it cannot be checked), Teredo 2001::/32 (the client
- * address is obfuscated), documentation 2001:db8::/32, unique-local fc00::/7, link-local
- * fe80::/10, the retired site-local fec0::/10 and multicast ff00::/8. Ranges that embed a
- * plain IPv4 address (::ffff:0:0/96, 64:ff9b::/96, 2002::/16) are handled by
- * {@link embeddedIPv4} instead, so a public address inside them stays reachable.
+ * IPv6 ranges blocked outright: ::/96 (holds :: and ::1), discard-only 100::/64, local-use NAT64
+ * 64:ff9b:1::/48 (embedded address is operator-defined), Teredo 2001::/32, documentation
+ * 2001:db8::/32, unique-local fc00::/7, link-local fe80::/10, site-local fec0::/10 and multicast
+ * ff00::/8. Ranges embedding a plain IPv4 address (::ffff:0:0/96, 64:ff9b::/96, 2002::/16) go
+ * through {@link embeddedIPv4} instead, so a public address inside them stays reachable.
  */
 const V6_BLOCKED: ReadonlyArray<[string, number]> = [
   ["::", 96],
@@ -153,12 +150,11 @@ export function isPrivateHost(hostname: string): boolean {
 }
 
 /**
- * DNS lookup used for every connection the guarded agent opens. It resolves all addresses
- * and refuses the connection if any is private, so a name pointing at a LAN host (such as
- * 127.0.0.1.nip.io) is blocked, and because the check runs at connect time against the
- * address actually dialled, DNS rebinding between a pre-check and the request cannot slip
- * through. Node calls this with `all: true` when happy-eyeballs is on and without it
- * otherwise, so both callback shapes are answered.
+ * DNS lookup used for every connection the guarded agent opens. It resolves all addresses and
+ * refuses the connection if any is private, so a name pointing at a LAN host (such as
+ * 127.0.0.1.nip.io) is blocked. The check runs at connect time against the address actually
+ * dialled, so DNS rebinding cannot slip through. Node calls this with `all: true` under
+ * happy-eyeballs and without it otherwise, so both callback shapes are answered.
  * @param hostname - Name being connected to.
  * @param options - Lookup options supplied by net/tls.
  * @param callback - Node-style callback taking either an address list or one address.
@@ -207,11 +203,10 @@ function assertFetchable(url: URL): void {
 
 /**
  * Fetch a user-supplied URL without letting it reach the private network. The hostname is
- * pre-filtered, the connection itself is DNS-checked by the guarded agent, and redirects
- * are followed by hand (at most {@link MAX_REDIRECTS}) so each target is re-checked - a
- * public URL could otherwise 302 to a LAN address. undici's own fetch is used rather than
- * the global one because a dispatcher from a separately installed undici is not
- * guaranteed to work with the copy bundled into Node.
+ * pre-filtered, the connection is DNS-checked by the guarded agent, and redirects are followed by
+ * hand (at most {@link MAX_REDIRECTS}) so each target is re-checked. undici's own fetch is used
+ * because a dispatcher from a separately installed undici may not work with the copy bundled into
+ * Node.
  * @param url - Absolute URL to fetch.
  * @param options - Timeout and headers.
  * @returns The final response, with its body unread and still bound to the timeout.

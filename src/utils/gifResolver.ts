@@ -242,16 +242,11 @@ export function slugToQuery(slug: string): string {
 }
 
 /**
- * Matches the GIF page links the model may invent - Tenor, Giphy, and Klipy (the library
- * Discord itself now uses). None of these are verifiable as written, so each is re-searched
- * and replaced with a direct URL or dropped.
- *
- * The slug (group 1) is lazy, so it ends at the first point where the rest can match: an
- * optional trailing slash, an optional query string or fragment (consumed so a stripped
- * link does not leave `?foo=bar` behind), then a boundary. The boundary set is whitespace,
- * end of text, or any character that cannot appear in a slug and commonly follows a link
- * in prose or markdown: sentence punctuation, closing brackets, `*` (bold), `>` (angle
- * brackets around a link), quotes, backticks (written as \x60) and `|` (table cells).
+ * Matches the GIF page links the model may invent (Tenor, Giphy, Klipy); none are verifiable as
+ * written, so each is re-searched and replaced with a direct URL or dropped. The slug (group 1) is
+ * lazy so it ends where the rest can match: optional trailing slash, optional query or fragment
+ * (consumed so no `?foo=bar` is left behind), then whitespace, end of text, or a character that
+ * cannot appear in a slug. Backticks are written as \x60.
  */
 const GIF_PAGE_PATTERN = String.raw`https?://(?:[\w-]+\.)?(?:tenor\.com/view/|giphy\.com/gifs/|klipy\.com/gifs/)([\w\-%]+?)/?(?:[?#][^\s<>"'*)\]\x60|]*?)?(?=[\s.,!?;:)\]*>"'\x60|]|$)`;
 
