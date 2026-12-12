@@ -105,6 +105,7 @@ import {
   SlashCommandBuilder,
 } from "discord.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { createRequire } from "module";
 import type OpenAI from "openai";
 import { tmpdir } from "os";
 import path from "path";
@@ -179,6 +180,30 @@ async function checkCommandsLoad(): Promise<void> {
     }
     check("commands", `${file} exports data + execute`, ok);
   }
+}
+
+/**
+ * Check that `@discordjs/rest` gets the undici major it declares. An npm override that forces a
+ * newer major breaks every Discord login: undici 8 returns discord.com's response headers with a
+ * Symbol(sensitiveHeaders) key, which the Headers constructor in makeRequest rejects.
+ */
+function checkDiscordRestUndici(): void {
+  const fromRoot = createRequire(path.join(ROOT, "package.json"));
+  const fromDjs = createRequire(fromRoot.resolve("discord.js"));
+  // The exports map hides package.json, so walk up from the entry file to the package folder.
+  let restDir = path.dirname(fromDjs.resolve("@discordjs/rest"));
+  while (!existsSync(path.join(restDir, "package.json"))) restDir = path.dirname(restDir);
+  const restPkgPath = path.join(restDir, "package.json");
+  const restPkg = JSON.parse(readFileSync(restPkgPath, "utf8")) as {
+    dependencies: Record<string, string>;
+  };
+  const undiciPkg = JSON.parse(
+    readFileSync(createRequire(restPkgPath).resolve("undici/package.json"), "utf8"),
+  ) as { version: string };
+  const wanted = /\d+/.exec(restPkg.dependencies.undici ?? "")?.[0];
+  const got = undiciPkg.version.split(".")[0];
+  if (wanted !== got) console.error(`    wants undici ${wanted}.x, resolves ${undiciPkg.version}`);
+  check("deps", "@discordjs/rest resolves the undici major it declares", wanted === got);
 }
 
 /**
@@ -2322,6 +2347,7 @@ void (async () => {
   try {
     await checkCommandsLoad();
     checkFormulaRegex();
+    checkDiscordRestUndici();
     checkMarkdownGuide();
     checkDiscordSplit();
     await checkChunkedSendFailure();
