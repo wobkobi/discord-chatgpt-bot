@@ -60,10 +60,30 @@ export interface MemoryRenderOptions {
   scope: string;
   /** IDs of every message in the current thread; entries for these are already in the prompt. */
   threadMessageIds: Iterable<string>;
+  /**
+   * IDs of messages shown elsewhere in the prompt (channel history); entries for these are
+   * skipped too. Kept apart from the thread IDs, whose oldest time also hides legacy entries.
+   */
+  shownMessageIds?: Iterable<string>;
   /** Most lines to render, newest kept. */
   maxEntries?: number;
   /** IANA zone for the timestamps; defaults to the process zone (TZ). */
   zone?: string;
+}
+
+/**
+ * A channel history message as the reply sees it: who sent it and its text, so memory and
+ * examples can skip what history already shows, and retrieval can read the lead-up.
+ */
+export interface HistoryMessage {
+  id: string;
+  authorId: string;
+  /** "You" for the bot, otherwise the author's username label. */
+  speaker: string;
+  /** Text with mentions resolved, before flattening. */
+  content: string;
+  /** The formatted history line. */
+  line: string;
 }
 
 /** One message in the channel history, as {@link formatChannelHistoryLine} takes it. */
@@ -106,6 +126,19 @@ export function truncateForMemory(text: string, max: number): string {
     .slice(0, Math.max(0, max - 1))
     .join("")
     .trimEnd()}…`;
+}
+
+/**
+ * A message's lines in a form for spotting the same text in two blocks: flattened as memory
+ * and history are, then split back into lines, with spacing and case evened out.
+ * @param text - Raw message text, or a burst of messages joined with newlines.
+ * @returns The comparable lines; empty for text with nothing left after flattening.
+ */
+export function comparableLines(text: string): string[] {
+  return flattenForMemory(text)
+    .split(" / ")
+    .map((line) => line.replace(/\s+/g, " ").trim().toLowerCase())
+    .filter(Boolean);
 }
 
 /**
@@ -341,7 +374,8 @@ export function migrateMemoryEntries(
  *
  * Filtering, in order: legacy summaries are dropped; entries from another scope are hidden
  * (a DM fact never surfaces in a guild), while legacy entries with no scope show everywhere;
- * entries already in the current thread are skipped so the model does not see a turn twice.
+ * entries already in the current thread or in channel history are skipped so the model does
+ * not see a turn twice.
  * Current entries are matched by message ID. Legacy entries carry no ID, so anything stored
  * at or after the thread's oldest message is assumed to belong to it - the save timestamp
  * always follows the message it records.
@@ -354,6 +388,7 @@ export function renderMemory(
   options: MemoryRenderOptions,
 ): string | null {
   const threadIds = new Set(options.threadMessageIds);
+  const shownIds = new Set(options.shownMessageIds ?? []);
   let oldestThreadTime: number | undefined;
   for (const id of threadIds) {
     const time = snowflakeTime(id);
@@ -369,7 +404,7 @@ export function renderMemory(
     if (!entry) continue;
     if (entry.scope !== undefined && entry.scope !== options.scope) continue;
     if (entry.messageId !== undefined) {
-      if (threadIds.has(entry.messageId)) continue;
+      if (threadIds.has(entry.messageId) || shownIds.has(entry.messageId)) continue;
     } else if (oldestThreadTime !== undefined && entry.timestamp >= oldestThreadTime) {
       continue;
     }
@@ -416,20 +451,20 @@ export function formatChannelHistoryLine(message: ChannelHistoryMessage): string
 }
 
 /**
- * Keep the newest channel history lines that fit the character and line budget.
- * @param newestFirst - Formatted lines, newest first.
- * @returns The kept lines oldest first, joined by newlines; empty when none fit.
+ * Keep the newest channel history messages whose lines fit the character and line budget.
+ * @param newestFirst - Messages with their formatted lines, newest first.
+ * @returns The kept messages, oldest first; empty when none fit.
  */
-export function joinChannelHistory(newestFirst: readonly string[]): string {
-  const kept: string[] = [];
+export function keepChannelHistory<T extends { line: string }>(newestFirst: readonly T[]): T[] {
+  const kept: T[] = [];
   let total = 0;
-  for (const line of newestFirst) {
+  for (const message of newestFirst) {
     if (kept.length >= CHANNEL_HISTORY_MAX_LINES) break;
-    if (total + line.length > CHANNEL_HISTORY_MAX_CHARS) break;
-    total += line.length + 1;
-    kept.push(line);
+    if (total + message.line.length > CHANNEL_HISTORY_MAX_CHARS) break;
+    total += message.line.length + 1;
+    kept.push(message);
   }
-  return kept.reverse().join("\n");
+  return kept.reverse();
 }
 
 /**
@@ -465,6 +500,25 @@ export function formatCurrentTime(ms: number, zone?: string): string {
 export function closeTruncatedReply(text: string): string {
   const fences = text.match(/```/g)?.length ?? 0;
   return fences % 2 === 1 ? `${text}\n\`\`\`\n…` : `${text}…`;
+}
+
+/**
+ * Remove a speaker label the model put on its own lines ("wobkobi: yeah"). Examples and
+ * history show every line as "Name: text", and models copy the shape however often they are
+ * told not to. Only the given names count, at the start of a line, bold or not.
+ * @param text - The reply.
+ * @param names - The labels to remove: the clone's persona name and username.
+ * @returns The reply without them.
+ */
+export function stripSpeakerLabel(text: string, names: readonly string[]): string {
+  const alts = [...new Set(names.map((n) => n.trim()).filter(Boolean))]
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  if (!alts) return text;
+  return text.replace(
+    new RegExp(`^[ \\t]*(?:\\*\\*)?(?:${alts})(?:\\*\\*)?[ \\t]*:[ \\t]*`, "gimu"),
+    "",
+  );
 }
 
 /**

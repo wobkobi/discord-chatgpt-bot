@@ -22,6 +22,12 @@ export interface StoredExample extends ExampleExchange {
   vec: string;
 }
 
+/** A channel the bank was built from, and the last message of it read so far. */
+export interface BankSource {
+  channelId: string;
+  lastMessageId: string;
+}
+
 /** The file on disk. */
 export interface ExampleBankFile {
   version: 1;
@@ -29,7 +35,12 @@ export interface ExampleBankFile {
   embeddingModel: string;
   dimensions: number;
   builtAt: string;
+  /** When the bot last added messages posted since the build. */
+  updatedAt?: string;
   /** Display name of the cloned person, as written in the examples. */
   name: string;
+  /** Where to resume reading at boot; absent on banks built from exports with no channel ID. */
+  sources?: BankSource[];
+  /** Newest first. */
   examples: StoredExample[];
 }

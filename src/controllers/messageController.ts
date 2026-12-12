@@ -2,11 +2,20 @@
 // Manages incoming Discord messages: applies rate limits, tracks conversation threads,
 // updates long-term memory, triggers AI reply generation, and persists chat state.
 
-import { cloneUserId, getStyleRules } from "@/services/characterService";
+import { getBotMode } from "@/config/botMode";
+import { followCloneMessage } from "@/services/bankCatchUp";
+import { cloneUserId, finishPersonaReply, personaExamplesFile } from "@/services/characterService";
 import {
-  applyStyleRules,
+  loadPeople,
+  namesFor,
+  notePeople,
+  peopleNamedIn,
+  sightingOf,
+  type Sighting,
+} from "@/services/peopleService";
+import {
   formatChannelHistoryLine,
-  joinChannelHistory,
+  keepChannelHistory,
   linkMentions,
   MEMORY_REPLY_MAX_CHARS,
   MEMORY_USER_MAX_CHARS,
@@ -14,8 +23,9 @@ import {
   resolveMentions,
   truncateForMemory,
   userLabel,
+  type HistoryMessage,
 } from "@/services/promptFormat";
-import { generateReply } from "@/services/replyService";
+import { generateReply, type Nickname } from "@/services/replyService";
 import { updateCloneMemory } from "@/store/cloneMemory";
 import { updateUserMemory } from "@/store/userMemory";
 import { ConversationContext } from "@/types/chat";
@@ -338,8 +348,8 @@ function mentionTargets(
     message.author.globalName,
     message.author.username,
   );
-  for (const [id, name] of mentionNamesOf(message).users) add(id, name);
-  for (const user of message.mentions.users.values()) add(user.id, user.username);
+  for (const user of message.mentions.users.values()) add(user.id, user.globalName, user.username);
+  for (const member of message.mentions.members?.values() ?? []) add(member.id, member.displayName);
   for (const turn of conversation.messages.values()) {
     if (turn.userId) add(turn.userId, turn.displayName, turn.name);
   }
@@ -350,7 +360,79 @@ function mentionTargets(
   for (const msg of recent) {
     add(msg.author.id, displayNameOf(msg), msg.author.globalName, msg.author.username);
   }
+  // What friends call each person, so "@Sam" pings the right one too
+  for (const [id, known] of people) for (const name of namesFor(id)) known.add(name);
   return people;
+}
+
+/**
+ * Other names of the people {@link mentionTargets} finds, then of anyone from the people
+ * list named in the thread or channel history, so "erin said" ties to Erin even when she
+ * isn't in the conversation. Nicknames come from the member cache, or the people list's last
+ * sighting for someone not cached; real names come from the people list. People known only by their username are left out.
+ * @param message - Message being answered.
+ * @param conversation - The thread the reply belongs to.
+ * @param botId - The bot's own user ID.
+ * @param channelHistory - Channel history the model will see, if any.
+ * @returns Each person's username and other names, the author first.
+ */
+async function nicknamesOf(
+  message: Message,
+  conversation: ConversationContext,
+  botId: string,
+  channelHistory?: string,
+): Promise<Nickname[]> {
+  const ids = new Set(mentionTargets(message, conversation, botId).keys());
+  const said = [...conversation.messages.values()].map((t) => t.content);
+  if (channelHistory) said.push(channelHistory);
+  for (const id of peopleNamedIn(said.join("\n"))) if (id !== botId) ids.add(id);
+  const out: Nickname[] = [];
+  for (const id of ids) {
+    const member = message.guild?.members.cache.get(id);
+    // Someone only named in the text may not be cached yet; the fetch caches them for later
+    const user =
+      member?.user ??
+      message.client.users.cache.get(id) ??
+      (await message.client.users.fetch(id).catch(() => null));
+    // The people file remembers the last username and nickname seen, for people not cached
+    const stored = loadPeople().get(id);
+    const username = user?.username ?? stored?.username;
+    if (!username) continue;
+    let nickname = stored?.nickname;
+    if (member) nickname = member.displayName !== username ? member.displayName : undefined;
+    const called = namesFor(id);
+    if (nickname || called.length) out.push({ username, nickname, called });
+  }
+  return out;
+}
+
+/**
+ * Everyone a message shows: its author and the people it mentions, bots left out, with
+ * server nicknames when the message came from a server.
+ * @param message - Any incoming message.
+ * @returns Sightings for the people list.
+ */
+function peopleSeenIn(message: Message): Sighting[] {
+  const seen: Sighting[] = [];
+  if (!message.author.bot) seen.push(sightingOf(message.author, message.member));
+  for (const user of message.mentions.users.values()) {
+    if (!user.bot) seen.push(sightingOf(user, message.mentions.members?.get(user.id)));
+  }
+  return seen;
+}
+
+/**
+ * Relabel a thread's turns with each speaker's current username, so a turn saved before
+ * someone renamed doesn't read as a second person. Speakers not in the user cache keep the
+ * stored label.
+ * @param conversation - The thread about to be sent.
+ * @param client - Client whose user cache holds current usernames.
+ */
+function refreshSpeakerLabels(conversation: ConversationContext, client: Client): void {
+  for (const turn of conversation.messages.values()) {
+    const current = turn.userId ? client.users.cache.get(turn.userId)?.username : undefined;
+    if (current) turn.displayName = current;
+  }
 }
 
 const interjectionTimers = new Map<string, NodeJS.Timeout>();
@@ -381,10 +463,6 @@ async function doReply(
 
   const userId = message.author.id;
   const guildId = message.guild?.id ?? null;
-
-  if (userId === cloneUserId) {
-    await updateCloneMemory(userId, { timestamp: Date.now(), content: cleanContent });
-  }
 
   const { useCooldown, cooldownTime } = getCooldownConfig(guildId);
   const cdKey = getCooldownContext(guildId, userId);
@@ -440,6 +518,7 @@ async function replyInThread(
   convIds.set(message.id, threadId);
 
   const conversation = touchThread(histories.get(contextKey)!, convIds, aliases, threadId);
+  refreshSpeakerLabels(conversation, client);
 
   const botName = client.user!.displayName;
   // Mentions become "@Name" here, once, so the thread, memory and prompt all hold the same
@@ -455,6 +534,7 @@ async function replyInThread(
 
   // Channel history is only used by replyService on new threads; skip the fetch otherwise
   let channelHistory: string | undefined;
+  let historyMessages: HistoryMessage[] | undefined;
   if (conversation.messages.size <= 1) {
     try {
       const fetched = await message.channel.messages.fetch({ limit: CHANNEL_HISTORY_FETCH });
@@ -462,18 +542,21 @@ async function replyInThread(
       const newestFirst = Array.from(fetched.values())
         .filter((msg) => msg.id !== message.id)
         .sort((a, b) => b.createdTimestamp - a.createdTimestamp);
-      const lines: string[] = [];
+      const lines: HistoryMessage[] = [];
       for (const msg of newestFirst) {
+        const speaker = msg.author.id === client.user!.id ? "You" : userLabel(msg.author.username);
+        const content = resolveMentions(msg.content, mentionNamesOf(msg));
         const line = formatChannelHistoryLine({
           timestamp: msg.createdTimestamp,
-          speaker: msg.author.id === client.user!.id ? "You" : userLabel(displayNameOf(msg)),
-          content: resolveMentions(msg.content, mentionNamesOf(msg)),
+          speaker,
+          content,
           hasAttachment: msg.attachments.size > 0 || msg.stickers.size > 0,
           now,
         });
-        if (line) lines.push(line);
+        if (line) lines.push({ id: msg.id, authorId: msg.author.id, speaker, content, line });
       }
-      channelHistory = joinChannelHistory(lines) || undefined;
+      historyMessages = keepChannelHistory(lines);
+      channelHistory = historyMessages.map((m) => m.line).join("\n") || undefined;
     } catch (err) {
       logger.error("[messageController] Failed to fetch channel history:", err);
     }
@@ -504,12 +587,14 @@ async function replyInThread(
       botName,
       scope,
       channelHistory,
+      historyMessages,
       blocks,
       genericUrls,
       emoteNames: message.guild ? guildEmoteNames(message.guild) : [],
       stickerNames: message.guild ? guildStickerNames(message.guild) : [],
       interject,
       reactions: true,
+      nicknames: await nicknamesOf(message, conversation, client.user!.id, channelHistory),
     },
   );
 
@@ -561,8 +646,7 @@ async function replyInThread(
   }
 
   // Persona typing habits, applied before anything is stored so history matches what was sent
-  const rules = getStyleRules();
-  if (rules && !failed) output = applyStyleRules(output, rules);
+  if (!failed) output = finishPersonaReply(output);
 
   // Only the sent text carries <@id> tags; history and memory keep "@Name", since stored
   // mention tags are stripped from the prompt and the model would lose who was named
@@ -656,6 +740,35 @@ async function rememberExchange(
 }
 
 /**
+ * Keep up with how the clone talks. Every server message of theirs the bot can see becomes a
+ * style sample candidate, tagged with its server (so it only shows there) and ID (so a message
+ * already in the prompt isn't a sample of itself). In persona mode it also schedules a bank
+ * catch-up, which adds their new replies as examples.
+ * @param message - A message from the clone.
+ * @param client - Logged-in client, for the catch-up.
+ * @param openai - Client for the catch-up's embeddings.
+ */
+function learnFromClone(message: Message, client: Client, openai: OpenAI): void {
+  const text = resolveMentions(
+    message.content.replace(new RegExp(`<@!?${client.user!.id}>`, "g"), "").trim(),
+    mentionNamesOf(message),
+  );
+  // Server messages only: DM scopes aren't per person, so a DM to the bot could otherwise be a
+  // sample in someone else's DM
+  if (text && message.guild) {
+    void updateCloneMemory(message.author.id, {
+      timestamp: message.createdTimestamp,
+      messageId: message.id,
+      scope: message.guild.id,
+      content: text,
+    });
+  }
+  if (getBotMode() === "persona" && message.guild) {
+    followCloneMessage(message, client, openai, cloneUserId, personaExamplesFile);
+  }
+}
+
+/**
  * Creates and returns the `messageCreate` event handler.
  * @param openai - The OpenAI client instance.
  * @param client - The Discord client instance.
@@ -667,6 +780,8 @@ export function handleNewMessage(
 ): (message: Message) => Promise<void> {
   return async (message: Message): Promise<void> => {
     const chanId = message.channel.id;
+    notePeople(peopleSeenIn(message));
+    if (message.author.id === cloneUserId) learnFromClone(message, client, openai);
     // Bot messages (this bot's own replies included) reset the interjection counter, then
     // stop here before any reply logic.
     if (message.author.bot) {

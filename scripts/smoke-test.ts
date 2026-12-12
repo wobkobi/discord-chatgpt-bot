@@ -11,15 +11,19 @@
 import "./smoke-env";
 
 import { resolveBotMode } from "@/config/botMode";
+import { catchUpExampleBank, novelExchanges } from "@/services/bankCatchUp";
 import {
   FINE_TUNE_SYSTEM_TEMPLATE,
+  finishPersonaReply,
   formatExampleBlock,
   getSystemPrompt,
   markdownGuide,
   normalisePersonaText,
+  pickStyleSamples,
   validatePersona,
 } from "@/services/characterService";
 import {
+  activeExampleBank,
   encodeVector,
   type ExampleBank,
   loadExampleBank,
@@ -29,11 +33,20 @@ import {
   setExampleBank,
 } from "@/services/exampleBank";
 import {
+  flushPeople,
+  loadPeople,
+  notePeople,
+  parsePeople,
+  peopleNamedIn,
+  usernameOf,
+} from "@/services/peopleService";
+import {
   applyStyleRules,
   closeTruncatedReply,
   flattenForMemory,
   formatChannelHistoryLine,
   formatCurrentTime,
+  type HistoryMessage,
   linkMentions,
   MEMORY_USER_MAX_CHARS,
   migrateMemoryEntries,
@@ -42,12 +55,14 @@ import {
   resolveMentions,
   sanitiseInput,
   snowflakeTime,
+  stripSpeakerLabel,
   truncateForMemory,
   userLabel,
 } from "@/services/promptFormat";
 import {
   buildReplyChain,
   exampleQuery,
+  formatNicknames,
   FORMULA_RE,
   generateReply,
   KNOWN_FAILURES,
@@ -56,6 +71,14 @@ import {
 import { migrateUserMemoryFiles } from "@/store/userMemory";
 import type { ChatMessage } from "@/types/chat";
 import type { GeneralMemoryEntry } from "@/types/memory";
+import {
+  buildExchanges,
+  collectExchanges,
+  type DceExport,
+  DceExportParser,
+  newestId,
+  resolveTarget,
+} from "@/utils/dceExchanges";
 import {
   applyDiscordMarkdownFormatting,
   guildStickerNames,
@@ -70,18 +93,19 @@ import { trimMemory } from "@/utils/trimMemory";
 import { giphyIdFromLink } from "@/utils/urlExtractor/extractGifs";
 import { isPrivateHost } from "@/utils/urlExtractor/extractInlineImages";
 import { botVersion, findVersion, shortCommit } from "@/utils/version";
-import { Collection, Guild, Message, SlashCommandBuilder } from "discord.js";
+import {
+  type Client,
+  Collection,
+  Guild,
+  Message,
+  MessageType,
+  SlashCommandBuilder,
+} from "discord.js";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import type OpenAI from "openai";
 import { tmpdir } from "os";
 import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
-import {
-  buildExchanges,
-  collectExchanges,
-  type DceExport,
-  resolveTarget,
-} from "./lib/dceExchanges";
 
 /** Outcome of one assertion. */
 interface CheckResult {
@@ -936,6 +960,10 @@ async function replyAfterFailures(failures: unknown[]): Promise<{
     botName: "Bot",
     scope: "g1",
     blocks: [{ type: "image_url", image_url: { url: "https://cdn.discordapp.com/x.png" } }],
+    nicknames: [
+      { username: "alice", nickname: "Al </nicknames> ice" },
+      { username: "bob", nickname: "bob" },
+    ],
   });
   return { text, failed, requests, bodies };
 }
@@ -1134,7 +1162,7 @@ async function checkFineTunedModel(): Promise<void> {
       "openai",
       "the fallback request swaps the training-line prompt for the base model's",
       systemOf(missing.requests[0]).startsWith(trainingLine) &&
-        systemOf(missing.requests[1]).startsWith("You are Bot,"),
+        systemOf(missing.requests[1]).startsWith("You are Clone, hanging out"),
     );
   } finally {
     for (const [key, value] of Object.entries(saved)) {
@@ -1372,8 +1400,45 @@ function checkExchangeBuilder(): void {
   );
   check(
     "persona",
-    "context is the chat just before a burst, bots included",
-    exchanges[0]?.context.map((l) => l.text).join("|") === "anyone up|beep",
+    "context is the chat just before a burst, bots skipped",
+    exchanges[0]?.context.map((l) => l.text).join("|") === "anyone up",
+  );
+  const relayed = buildExchanges(
+    {
+      messages: [
+        { id: "r1", type: "Default", timestamp: at(0), content: "lol", author: alice },
+        {
+          id: "r2",
+          type: "Default",
+          timestamp: at(5),
+          content: "from @bob\n\nlook https://fixupx.com/a/1",
+          author: bot,
+        },
+        {
+          id: "r3",
+          type: "Default",
+          timestamp: at(10),
+          content: "omg @Alice",
+          author: alice,
+          mentions: [alice],
+        },
+        {
+          id: "r4",
+          type: "Default",
+          timestamp: at(15),
+          content: "from @Alice\n\nhttps://fixupx.com/b/2",
+          author: bot,
+        },
+      ],
+    },
+    "1",
+  );
+  check(
+    "persona",
+    "a link bot's repost counts as the sharer's message; nickname mentions become usernames",
+    relayed[1]?.context[0]?.name === "bob" &&
+      relayed[1].context[0].text === "look https://fixupx.com/a/1" &&
+      relayed[1].reply === "omg @alice\nhttps://fixupx.com/b/2",
   );
   check(
     "persona",
@@ -1385,13 +1450,68 @@ function checkExchangeBuilder(): void {
   check("persona", "link-only and non-chat messages are dropped", exchanges.length === 2);
   check(
     "persona",
-    "a name resolves to the one ID that uses it, and its display name",
-    resolveTarget([channel], "ALICE").id === "1" && resolveTarget([channel], "1").name === "Alice",
+    "a nickname resolves to the one ID that uses it, named by username",
+    resolveTarget([channel], "ALICE").id === "1" && resolveTarget([channel], "1").name === "alice",
   );
   check(
     "persona",
     "an unknown name throws",
     throws(() => resolveTarget([channel], "carol")),
+  );
+
+  // Streamed parse: text full of JSON syntax, split mid-escape and mid-character
+  const tricky = '}] "messages": [ {\\ \u{1f525} \n';
+  const file = JSON.stringify(
+    {
+      guild: { name: "g", messages: [{ id: "decoy" }] },
+      channel: { id: "c1", name: "c", topic: "{ not a key }" },
+      messages: [
+        ...channel.messages,
+        {
+          id: "j",
+          type: "Default",
+          timestamp: at(950),
+          content: tricky,
+          author: alice,
+          attachments: [{ url: "x" }],
+        },
+      ],
+      messageCount: channel.messages.length + 1,
+    },
+    null,
+    2,
+  );
+  const streamed = (size: number): DceExport => {
+    const parser = new DceExportParser();
+    for (let i = 0; i < file.length; i += size) parser.push(file.slice(i, i + size));
+    return parser.finish();
+  };
+  const ok = [1, 7, file.length].every((size) => {
+    const parsed = streamed(size);
+    return (
+      parsed.channel?.id === "c1" &&
+      parsed.messages.length === channel.messages.length + 1 &&
+      parsed.messages.at(-1)?.content === tricky &&
+      parsed.messages[5]?.reference?.messageId === "a" &&
+      !("attachments" in parsed.messages.at(-1)!)
+    );
+  });
+  check("persona", "a streamed export parses the same at any chunk size, channel ID included", ok);
+  check(
+    "persona",
+    "the newest snowflake is found numerically, not by string order",
+    newestId(["99", "100", "1000000000000000000"]) === "1000000000000000000" &&
+      newestId(["900", "1000"]) === "1000" &&
+      newestId([]) === undefined,
+  );
+  check(
+    "persona",
+    "a truncated or non-export stream throws",
+    throws(() => {
+      const parser = new DceExportParser();
+      parser.push(file.slice(0, file.length / 2));
+      parser.finish();
+    }) && throws(() => new DceExportParser().finish()),
   );
   const dupes: DceExport = {
     messages: [
@@ -1405,6 +1525,182 @@ function checkExchangeBuilder(): void {
     collectExchanges([dupes], "1", 10).filter((e) => e.reply === "nah").length === 1 &&
       collectExchanges([dupes], "1", 10)[0]?.reply === "nah",
   );
+}
+
+/**
+ * Verify the boot catch-up: messages after the bank's last one are read across pages, the
+ * clone's new replies (a link bot's repost included) are embedded and added newest first, a
+ * reply already in the bank is skipped, the saved place moves on, and a failed embedding
+ * saves nothing so the same messages are read again next time.
+ */
+async function checkBankCatchUp(): Promise<void> {
+  const dir = mkdtempSync(path.join(tmpdir(), "smoke-catchup-"));
+  const file = path.join(dir, "persona-examples.json");
+  const peopleFile = path.join(dir, "people.json");
+  const before = activeExampleBank();
+  const clone = { id: "1", username: "clone_user", bot: false };
+  const friend = { id: "2", username: "friend_99", bot: false };
+  const relayBot = { id: "3", username: "linkbot", bot: true };
+  const users = new Collection<string, typeof clone>([[clone.id, clone]]);
+  const empty = new Collection<string, typeof clone>();
+  const posts: Message[] = [];
+  const post = (
+    id: number,
+    author: typeof clone,
+    content: string,
+    extra: { replyTo?: number; mentions?: typeof users } = {},
+  ): void => {
+    posts.push({
+      id: String(id),
+      type: extra.replyTo ? MessageType.Reply : MessageType.Default,
+      // Ten minutes apart, so no two messages merge into one burst
+      createdAt: new Date(Date.UTC(2026, 11, 12) + id * 600_000),
+      content,
+      author,
+      member: null,
+      mentions: { users: extra.mentions ?? empty },
+      reference: extra.replyTo ? { messageId: String(extra.replyTo) } : null,
+      client: { users: { cache: new Map() } },
+    } as unknown as Message);
+  };
+  for (let id = 101; id <= 250; id++) {
+    if (id === 151) post(id, clone, "yeah keen", { replyTo: 150 });
+    else if (id === 160) post(id, clone, "Old one");
+    else if (id === 170)
+      post(id, relayBot, "from <@1>\n\nhttps://x.example/y check this", { mentions: users });
+    else post(id, friend, id === 150 ? "you coming tonight?" : `filler ${id}`);
+  }
+  let fetches = 0;
+  const channel = {
+    guildId: "g1",
+    isTextBased: () => true,
+    messages: {
+      fetch: ({ after, limit }: { after: string; limit: number }) => {
+        fetches++;
+        const page = posts
+          .filter((m) => BigInt(m.id) > BigInt(after))
+          .slice(0, limit)
+          .reverse();
+        return Promise.resolve(new Collection(page.map((m) => [m.id, m])));
+      },
+    },
+  };
+  const client = {
+    channels: {
+      fetch: (id: string) =>
+        Promise.resolve(
+          ["900", "901"].includes(id)
+            ? channel
+            : id === "902"
+              ? { ...channel, guildId: "g2" }
+              : id === "903"
+                ? { ...channel, messages: { fetch: () => Promise.reject(new Error("50001")) } }
+                : null,
+        ),
+    },
+  } as unknown as Client;
+  let embedded = 0;
+  const openai = {
+    embeddings: {
+      create: ({ input }: { input: string[] }) => {
+        embedded += input.length;
+        return Promise.resolve({
+          data: input.map((_, index) => ({ index, embedding: [1, 0, 0, 0] })),
+        });
+      },
+    },
+  } as unknown as OpenAI;
+  const broken = {
+    embeddings: { create: () => Promise.reject(new Error("down")) },
+  } as unknown as OpenAI;
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      embeddingModel: "test-embed",
+      dimensions: 4,
+      builtAt: "2026-12-11T00:00:00.000Z",
+      name: "clone_user",
+      sources: [{ channelId: "900", lastMessageId: "100" }],
+      examples: [{ context: [], reply: "old one", vec: encodeVector([0, 1, 0, 0]) }],
+    }),
+  );
+  interface BankFile {
+    sources: { lastMessageId: string }[];
+    examples: { reply: string; context: { name: string }[] }[];
+    updatedAt?: string;
+  }
+  const readBank = (): BankFile => JSON.parse(readFileSync(file, "utf-8")) as BankFile;
+  try {
+    const added = await catchUpExampleBank(client, openai, "1", file, peopleFile);
+    const saved = readBank();
+    check(
+      "persona",
+      "catch-up reads every page after the saved place and adds the clone's new replies, newest first",
+      added === 2 &&
+        fetches === 2 &&
+        embedded === 2 &&
+        saved.examples.map((e) => e.reply).join("|") ===
+          "https://x.example/y check this|yeah keen|old one" &&
+        saved.examples[1]?.context[0]?.name === "friend_99" &&
+        saved.sources[0]?.lastMessageId === "250" &&
+        !!saved.updatedAt &&
+        activeExampleBank()?.examples.length === 3,
+    );
+    check(
+      "persona",
+      "a link bot's repost counts as the clone's, and a reply already in the bank is skipped",
+      saved.examples.filter((e) => e.reply.toLowerCase() === "old one").length === 1 &&
+        saved.examples[0]?.reply === "https://x.example/y check this",
+    );
+    check(
+      "persona",
+      "nothing new since the saved place adds nothing",
+      (await catchUpExampleBank(client, openai, "1", file, peopleFile)) === 0 &&
+        readBank().examples.length === 3,
+    );
+    post(251, clone, "fresh take");
+    const untouched = readFileSync(file, "utf-8");
+    check(
+      "persona",
+      "a failed embedding saves nothing, so the messages are read again next boot",
+      (await catchUpExampleBank(client, broken, "1", file, peopleFile).then(
+        () => false,
+        () => true,
+      )) && readFileSync(file, "utf-8") === untouched,
+    );
+    const followed = await catchUpExampleBank(client, openai, "1", file, peopleFile, [
+      { channelId: "901", guildId: "g1", lastMessageId: "240" },
+      { channelId: "900", guildId: "g1", lastMessageId: "1" },
+      { channelId: "902", guildId: "g2", lastMessageId: "240" },
+      { channelId: "903", guildId: "g1", lastMessageId: "240" },
+    ]);
+    const sources = readBank().sources as { channelId: string; lastMessageId: string }[];
+    check(
+      "persona",
+      "a new channel in the bank's server is followed, one elsewhere isn't, and one that can't be read doesn't stop the rest",
+      followed === 1 &&
+        sources.map((s) => `${s.channelId}:${s.lastMessageId}`).join() ===
+          "900:251,901:251,903:240",
+    );
+    check(
+      "persona",
+      "novel exchanges drop repeats among themselves and against the bank",
+      novelExchanges(
+        [
+          { context: [], reply: "A", at: 1 },
+          { context: [], reply: "a", at: 2 },
+          { context: [], reply: "b", at: 3 },
+        ],
+        [{ context: [], reply: "B", vec: "" }],
+      )
+        .map((e) => e.reply)
+        .join() === "a",
+    );
+  } finally {
+    setExampleBank(before);
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -1474,6 +1770,23 @@ async function checkExampleBank(): Promise<void> {
     (formatExampleBlock([{ context: [], reply: "hi <@123>" }], "Clone") ?? "").includes(
       "Clone: hi @someone",
     ),
+  );
+  const shownTwice = formatExampleBlock(
+    [
+      { context: [], reply: "Same  Line" },
+      { context: [], reply: "same line\nplus a new one" },
+      { context: [], reply: "unrelated" },
+    ],
+    "Clone",
+    ["same line"],
+  );
+  check(
+    "persona",
+    "an example already shown as a style sample is skipped; a burst with new lines is kept",
+    !!shownTwice &&
+      !shownTwice.includes("Clone: Same  Line") &&
+      shownTwice.includes("plus a new one") &&
+      shownTwice.includes("unrelated"),
   );
   const block = formatExampleBlock(near, "Clone") ?? "";
   check(
@@ -1554,6 +1867,18 @@ function checkPersonaPrompt(): void {
     "a caricature sits after the persona block",
     loud.indexOf("</persona>") < loud.indexOf("<caricature>") && loud.includes("turn it up"),
   );
+  setExampleBank({ ...fixtureBank(), name: "clone_99" });
+  try {
+    check(
+      "persona",
+      "the clone's username is named so their own live lines aren't read as the bot's",
+      getSystemPrompt("Bot", "persona", base).includes(
+        "- Clone (username clone_99) is the real person you imitate.",
+      ) && faithful.includes("<nicknames>"),
+    );
+  } finally {
+    setExampleBank(null);
+  }
   check(
     "persona",
     "the fine-tune fallback prompt does not promise <examples>",
@@ -1598,6 +1923,118 @@ function checkPersonaPrompt(): void {
   );
 }
 
+/**
+ * Verify the persona blocks don't repeat or leak into each other: style samples by scope and
+ * ID, examples against lines already shown, memory against channel history, retrieval at a
+ * thread's start, the prompt rules per mode, and a copied speaker label on the reply.
+ */
+function checkPersonaContext(): void {
+  const entries: GeneralMemoryEntry[] = [
+    { timestamp: 1, content: "legacy line" },
+    { timestamp: 2, content: "dm secret", scope: "dm", messageId: "1" },
+    { timestamp: 3, content: "guild line", scope: "g1", messageId: "2" },
+    { timestamp: 4, content: "the message being answered", scope: "g1", messageId: "3" },
+  ];
+  const samples = pickStyleSamples(entries, "g1", new Set(["3"]));
+  check(
+    "persona",
+    "a style sample from a DM never shows in a server, nor does the message being answered",
+    samples.join("|") === "legacy line|guild line",
+  );
+  const padded = [
+    { timestamp: 0, content: "kept", scope: "g1" },
+    ...Array.from({ length: 6 }, (_, i) => ({ timestamp: i + 1, content: " ", scope: "g1" })),
+  ];
+  check(
+    "persona",
+    "empty clone messages don't use up style sample slots",
+    pickStyleSamples(padded, "g1").join("|") === "kept",
+  );
+
+  const block = formatExampleBlock(
+    [
+      { context: [], reply: "yeah\nNah  THEN" },
+      { context: [], reply: "fresh line" },
+    ],
+    "Clone",
+    ["yeah\nnah then"],
+  );
+  check(
+    "persona",
+    "an example the clone just said in the thread or channel is skipped, across line breaks",
+    !!block && !block.includes("Clone: yeah") && block.includes("Clone: fresh line"),
+  );
+
+  const history: HistoryMessage[] = [
+    { id: "50", authorId: "u1", speaker: "alice", content: "lunch?", line: "alice: lunch?" },
+    { id: "51", authorId: "bot", speaker: "You", content: "sure", line: "You: sure" },
+  ];
+  check(
+    "persona",
+    "at a thread's start the example query uses channel history, the bot's lines as the clone",
+    exampleQuery([], "bob: where", "Clone", history) === "alice: lunch?\nClone: sure\nbob: where",
+  );
+  check(
+    "persona",
+    "mid-thread the example query ignores channel history",
+    exampleQuery([{ role: "user", content: "bob: hi" }], "bob: where", "Clone", history) ===
+      "bob: hi\nbob: where",
+  );
+
+  const memory =
+    renderMemory(
+      [
+        { timestamp: 1, role: "user", name: "Alice", content: "in history", messageId: "50" },
+        { timestamp: 2, role: "user", name: "Alice", content: "only here", messageId: "40" },
+      ],
+      { userName: "Alice", scope: "g1", threadMessageIds: ["900"], shownMessageIds: ["50"] },
+    ) ?? "";
+  check(
+    "persona",
+    "a memory entry already shown in channel history is not repeated",
+    !memory.includes("in history") && memory.includes("only here"),
+  );
+
+  const base = { cloneUserId: "", baseDescription: "desc", name: "Clone" };
+  const persona = getSystemPrompt("Bot", "persona", base);
+  const plain = getSystemPrompt("Bot", "plain", base);
+  check(
+    "persona",
+    "persona mode sizes replies by the examples; plain mode keeps the short default",
+    persona.includes("match how long Clone's replies run") &&
+      !persona.includes("1-3 sentences") &&
+      plain.includes("1-3 sentences"),
+  );
+  check(
+    "persona",
+    "plain mode names neither <style_samples> nor <examples> among its records",
+    !plain.includes("<style_samples>") &&
+      persona.includes("<style_samples> are Clone's latest messages, for tone") &&
+      persona.includes("<memory> holds your earlier conversations"),
+  );
+
+  check(
+    "persona",
+    "a copied speaker label is stripped from each line, bold or not, other names kept",
+    stripSpeakerLabel("Clone: yeah\n**clone_99**: nah\nbob: hi", ["Clone", "clone_99"]) ===
+      "yeah\nnah\nbob: hi",
+  );
+  const saved = process.env.BOT_MODE;
+  try {
+    process.env.BOT_MODE = "persona";
+    const persona = finishPersonaReply("Clone: ok");
+    process.env.BOT_MODE = "plain";
+    check(
+      "persona",
+      "a persona reply loses a leaked label; a plain reply is sent as written",
+      persona === "ok" && finishPersonaReply("Clone: ok") === "Clone: ok",
+    );
+  } finally {
+    if (saved === undefined) delete process.env.BOT_MODE;
+    else process.env.BOT_MODE = saved;
+  }
+}
+
 /** Verify a persona-mode reply sends the examples as a quoted user message before history. */
 async function checkPersonaReply(): Promise<void> {
   const saved = process.env.BOT_MODE;
@@ -1622,10 +2059,171 @@ async function checkPersonaReply(): Promise<void> {
       typeof messages[examplesAt]?.content === "string" &&
         messages[examplesAt].content.includes("Clone: zero"),
     );
+    const nick = messages.find(
+      (m) => typeof m.content === "string" && m.content.startsWith("<nicknames>"),
+    )?.content as string | undefined;
+    check(
+      "persona",
+      "nicknames are quoted by username, a nickname that is the username is skipped, and the tag can't be closed early",
+      messages.find((m) => m.content === nick)?.role === "user" &&
+        !!nick?.includes('- alice is shown as "Al  ice"') &&
+        !nick.includes("- bob ") &&
+        nick.split("</nicknames>").length === 2,
+    );
   } finally {
     setExampleBank(null);
     if (saved === undefined) delete process.env.BOT_MODE;
     else process.env.BOT_MODE = saved;
+  }
+}
+
+/**
+ * Verify the people list and the names block: bad entries are skipped rather than thrown,
+ * a missing file is an empty list, and a person shows with a nickname, real names, both, or
+ * not at all when they go by their username alone.
+ */
+async function checkPeopleNames(): Promise<void> {
+  const people = parsePeople(
+    {
+      comment: "x",
+      "111": { username: "sam_99", nickname: " Sammy ", names: ["Sam"] },
+      "222": { username: "alex", names: ["Alexander", " Alex ", 5] },
+      "333": { username: "new_person", names: [] },
+      "444": { names: "Zoë" },
+      "555": "Old style",
+      abc: { names: ["Nope"] },
+    },
+    "people.json",
+  );
+  check(
+    "people",
+    "people.json keeps ID > person entries, trims, takes one name as a string, skips bad entries",
+    people.size === 4 &&
+      people.get("111")?.nickname === "Sammy" &&
+      people.get("222")?.names.join("|") === "Alexander|Alex" &&
+      people.get("333")?.names.length === 0 &&
+      people.get("444")?.names.join() === "Zoë",
+  );
+  check(
+    "people",
+    "a non-object people file and a missing one are both empty",
+    parsePeople(["Sam"], "people.json").size === 0 &&
+      loadPeople(path.join(tmpdir(), "no-such-people.json")).size === 0,
+  );
+  const dir = mkdtempSync(path.join(tmpdir(), "smoke-people-"));
+  const file = path.join(dir, "people.json");
+  writeFileSync(
+    file,
+    JSON.stringify({
+      "111": { username: "sam_renamed", names: ["Sam"] },
+      "222": { names: ["Zoë"] },
+      "333": { names: [] },
+    }),
+  );
+  try {
+    check(
+      "people",
+      "a real name in chat finds its person as a whole word, any case, accents included",
+      peopleNamedIn("lol SAM said that", file).join() === "111" &&
+        peopleNamedIn("samuel and salsam", file).length === 0 &&
+        peopleNamedIn("ask zoë", file).join() === "222",
+    );
+    check(
+      "people",
+      "a username is looked up by ID, so a rename is followed; someone without one has none",
+      usernameOf("111", file) === "sam_renamed" && usernameOf("222", file) === undefined,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  await checkPeopleUpkeep();
+  const block = formatNicknames([
+    { username: "alice", nickname: "Big Al", called: ["Sam"] },
+    { username: "bob", called: ["Robert", "Rob"] },
+    { username: "carol", nickname: "carol", called: [] },
+  ]);
+  check(
+    "people",
+    "the names block lists nicknames and what friends call people, and skips username-only people",
+    !!block?.includes('- alice is shown as "Big Al" and is called Sam') &&
+      block.includes("- bob is called Robert or Rob") &&
+      !block.includes("carol"),
+  );
+}
+
+/**
+ * The bot keeps people.json current itself: new people are added with no names, renames
+ * update username and nickname, hand-written names and extra fields survive every write, a
+ * DM sighting leaves the nickname alone, and an unparseable file is never overwritten.
+ */
+async function checkPeopleUpkeep(): Promise<void> {
+  const dir = mkdtempSync(path.join(tmpdir(), "smoke-people-upkeep-"));
+  const file = path.join(dir, "nested", "people.json");
+  const read = (): Record<string, Record<string, unknown>> =>
+    JSON.parse(readFileSync(file, "utf-8")) as Record<string, Record<string, unknown>>;
+  try {
+    notePeople(
+      [
+        { id: "111", username: "sam_99", nickname: "Sammy" },
+        { id: "222", username: "alex", nickname: null },
+        { id: "bot?", username: "nope" },
+      ],
+      file,
+    );
+    const added = await flushPeople(file);
+    const created = read();
+    check(
+      "people",
+      "new people are added with username, nickname and empty names, in a new file",
+      added === 2 &&
+        typeof created.comment === "string" &&
+        JSON.stringify(created["111"]) ===
+          JSON.stringify({ username: "sam_99", nickname: "Sammy", names: [] }) &&
+        JSON.stringify(created["222"]) === JSON.stringify({ username: "alex", names: [] }) &&
+        !("bot?" in created),
+    );
+
+    // Hand edit: names plus a field the bot doesn't know
+    created["111"] = { ...created["111"], names: ["Sam"], note: "keeps this" };
+    writeFileSync(file, JSON.stringify(created, null, 2));
+    notePeople([{ id: "111", username: "sam_renamed" }], file);
+    await flushPeople(file);
+    const renamed = read()["111"] ?? {};
+    check(
+      "people",
+      "a rename updates username and keeps hand-written names, extra fields and the nickname",
+      renamed.username === "sam_renamed" &&
+        renamed.nickname === "Sammy" &&
+        JSON.stringify(renamed.names) === '["Sam"]' &&
+        renamed.note === "keeps this",
+    );
+
+    notePeople([{ id: "111", username: "sam_renamed", nickname: null }], file);
+    await flushPeople(file);
+    check(
+      "people",
+      "a server sighting with no nickname clears the stored one",
+      !("nickname" in (read()["111"] ?? {})),
+    );
+
+    const before = readFileSync(file, "utf-8");
+    notePeople([{ id: "111", username: "sam_renamed", nickname: null }], file);
+    check(
+      "people",
+      "a sighting that changes nothing writes nothing",
+      (await flushPeople(file)) === 0 && readFileSync(file, "utf-8") === before,
+    );
+
+    writeFileSync(file, "{ broken");
+    notePeople([{ id: "999", username: "someone" }], file);
+    await flushPeople(file);
+    check(
+      "people",
+      "an unparseable people file is left alone rather than overwritten",
+      readFileSync(file, "utf-8") === "{ broken",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -1659,7 +2257,10 @@ void (async () => {
     await checkExampleBank();
     checkStyleRules();
     checkPersonaPrompt();
+    checkPersonaContext();
     await checkPersonaReply();
+    await checkPeopleNames();
+    await checkBankCatchUp();
     checkReplyChain();
     await checkReplyRecovery();
     await checkDefaultModel();

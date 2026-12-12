@@ -124,7 +124,7 @@ export function apiSafeName(username: string): string {
 
 /**
  * The name people see for a message's author: server nickname, then global display name,
- * then username.
+ * then username. Only for matching names in replies; the model sees people by username.
  * @param message - The Discord message.
  * @returns The author's display name.
  */
@@ -133,18 +133,18 @@ export function displayNameOf(message: Message): string {
 }
 
 /**
- * Collect display names for every user, role and channel a message mentions, so the tags
- * can be shown to the model as readable names. Member nicknames override global names.
+ * Collect names for every user, role and channel a message mentions, so the tags can be
+ * shown to the model as readable names. Users go by username, which stays the same when a
+ * nickname changes and matches the persona example bank. The bot itself goes by its display
+ * name, the name the system prompt gives it, so a ping to it reads as addressing it.
  * @param message - The Discord message.
  * @returns Name maps keyed by ID.
  */
 export function mentionNamesOf(message: Message): MentionNames {
   const users = new Map<string, string>();
   for (const user of message.mentions.users.values()) {
-    users.set(user.id, user.globalName ?? user.username);
-  }
-  for (const member of message.mentions.members?.values() ?? []) {
-    users.set(member.id, member.displayName);
+    const self = user.id === message.client.user?.id;
+    users.set(user.id, self ? message.client.user.displayName : user.username);
   }
   const roles = new Map<string, string>();
   for (const role of message.mentions.roles.values()) roles.set(role.id, role.name);
@@ -320,7 +320,7 @@ export function createChatMessage(
     id: message.id,
     role,
     name,
-    displayName: role === "user" ? displayNameOf(message) : (botName ?? "Bot"),
+    displayName: role === "user" ? message.author.username : (botName ?? "Bot"),
     userId: role === "user" ? message.author.id : undefined,
     content: message.content,
     replyToId: message.reference?.messageId,

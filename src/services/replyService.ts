@@ -13,11 +13,13 @@ import {
   getStyleSamples,
   getSystemPrompt,
   personaExamplesFile,
+  recentCloneMessages,
 } from "@/services/characterService";
 import { pickExamples, requireExampleBank } from "@/services/exampleBank";
 import {
   closeTruncatedReply,
   flattenForMemory,
+  type HistoryMessage,
   renderMemory,
   replaceGifUrls,
   sanitiseInput,
@@ -84,7 +86,8 @@ function withoutMedia(messages: readonly RequestMessage[]): RequestMessage[] | n
 /**
  * Cut a request down to everything before the history (system messages and the persona
  * voice block of examples and style samples), the last few thread turns and the current
- * turn, dropping memory and channel history, for retrying after the context was too long.
+ * turn, dropping memory, nicknames and channel history, for retrying after the context was
+ * too long.
  * @param messages - The request messages, laid out system > voice block > history >
  *   thread turns > current.
  * @param historyStart - Index of the first memory or channel history message.
@@ -355,6 +358,8 @@ export interface ReplyOptions {
   scope: string;
   /** Recent channel lines, oldest first, already formatted; used on fresh threads only. */
   channelHistory?: string;
+  /** The messages behind {@link ReplyOptions.channelHistory}, oldest first. */
+  historyMessages?: HistoryMessage[];
   /** Pre-extracted multimodal blocks (text, images, files) for the current message. */
   blocks?: Block[];
   /** Remaining URLs to include as text blocks. */
@@ -367,6 +372,47 @@ export interface ReplyOptions {
   interject?: boolean;
   /** True when the reply can react to the message, so the model is told about `[REACT: ...]`. */
   reactions?: boolean;
+  /** Nicknames and real names of people in the conversation, where they add to the username. */
+  nicknames?: Nickname[];
+}
+
+/** What a person goes by besides the username they are labelled with. */
+export interface Nickname {
+  username: string;
+  /** Server nickname, when it differs from the username. */
+  nickname?: string;
+  /** What friends call them, from the people list. */
+  called?: string[];
+}
+
+/** Cap on people listed, so a busy channel can't crowd the prompt. */
+const MAX_NICKNAMES = 30;
+
+/**
+ * Quote the names list for the model. Chat lines label people by username, which stays put
+ * when a nickname changes; this maps each to the name the server shows and what friends call
+ * them, so the model knows who is who and names people the way the chat does. Nicknames are
+ * written by members, so the block is user content and the closing tag is stripped.
+ * @param nicknames - Each person's username and other names.
+ * @returns The block, or null when there is nothing to list.
+ */
+export function formatNicknames(nicknames: readonly Nickname[]): string | null {
+  const clean = (name: string): string => stripTag(name, "nicknames");
+  const lines = nicknames
+    .map((n) => {
+      const parts: string[] = [];
+      if (n.nickname && n.nickname !== n.username) parts.push(`is shown as "${clean(n.nickname)}"`);
+      if (n.called?.length) parts.push(`is called ${n.called.map(clean).join(" or ")}`);
+      return parts.length ? `- ${userLabel(n.username)} ${parts.join(" and ")}` : "";
+    })
+    .filter(Boolean)
+    .slice(0, MAX_NICKNAMES);
+  if (!lines.length) return null;
+  return (
+    "<nicknames>\nWhat the server shows for people here (nicknames can be set by the person or by friends and change often) and what friends call them. When you name someone, use their nickname, a short form of it, their name, or whatever the chat calls them, the way friends do, rather than the raw username.\n" +
+    lines.join("\n") +
+    "\n</nicknames>"
+  );
 }
 
 /**
@@ -451,18 +497,20 @@ const EXAMPLE_QUERY_MAX_CHARS = 1500;
  * @param turns - Prior turns on the reply chain, oldest first.
  * @param currentLine - The current message as "Name: text".
  * @param cloneName - Label for the bot's own turns.
+ * @param history - Channel history, oldest first. On a new thread there are no turns, so the
+ *   last few history lines stand in for them; otherwise retrieval would see one line.
  * @returns The query text, at most {@link EXAMPLE_QUERY_MAX_CHARS} characters.
  */
 export function exampleQuery(
   turns: ReplyChain["turns"],
   currentLine: string,
   cloneName: string,
+  history: readonly HistoryMessage[] = [],
 ): string {
-  const lines = turns
-    .slice(-EXAMPLE_QUERY_TURNS)
-    .map((t) =>
-      flattenForMemory(t.role === "assistant" ? `${cloneName}: ${t.content}` : t.content),
-    );
+  const lead = turns.length
+    ? turns.map((t) => (t.role === "assistant" ? `${cloneName}: ${t.content}` : t.content))
+    : history.map((m) => `${m.speaker === "You" ? cloneName : m.speaker}: ${m.content}`);
+  const lines = lead.slice(-EXAMPLE_QUERY_TURNS).map(flattenForMemory).filter(Boolean);
   lines.push(flattenForMemory(currentLine));
   return lines.join("\n").slice(-EXAMPLE_QUERY_MAX_CHARS);
 }
@@ -497,6 +545,8 @@ export async function generateReply(
     stickerNames = [],
     channelHistory,
   } = options;
+  // History only reaches the prompt on a fresh thread, so only then does it count as shown
+  const history = convoHistory.size <= 1 ? (options.historyMessages ?? []) : [];
   if (!userMemory.has(userId)) {
     try {
       const loaded = await loadUserMemory(userId);
@@ -570,8 +620,11 @@ export async function generateReply(
   // too. They sit before historyStart so a shortened retry keeps the voice and drops only
   // history. The fine-tune fallback adds the style samples alone, since a fine-tune bot has
   // no example bank.
+  // Messages the model already sees as turns (the current one included) or in channel
+  // history aren't samples too
+  const shown = new Set([...chain.ids, ...history.map((m) => m.id)]);
   const styleSamples = (): RequestMessage | null => {
-    const block = getStyleSamples(options.botName);
+    const block = getStyleSamples(options.botName, options.scope, shown);
     return block ? { role: "user", content: block } : null;
   };
   // Current turn text, needed here for the example query and below for the turn itself
@@ -582,9 +635,30 @@ export async function generateReply(
     // One quoted message for both, since both are voice references
     const bank = requireExampleBank(personaExamplesFile);
     const cloneName = cloneDisplayName(options.botName);
-    const query = exampleQuery(chain.turns, `${userName}: ${currentText}`, cloneName);
-    const examples = formatExampleBlock(await pickExamples(openai, bank, query), cloneName);
-    const voice = [examples, getStyleSamples(options.botName)].filter(Boolean).join("\n\n");
+    // The bank labels the clone by the name it was built with, so the query does too
+    const query = exampleQuery(
+      chain.turns,
+      `${userName}: ${currentText}`,
+      bank.name || cloneName,
+      history,
+    );
+    // Everything the clone said that the prompt already holds, so no example repeats it
+    const cloneSaid = [
+      ...recentCloneMessages(options.scope, shown),
+      ...chain.ids.flatMap((id) => {
+        const turn = convoHistory.get(id);
+        return turn?.userId === cloneUserId ? [turn.content] : [];
+      }),
+      ...history.filter((m) => m.authorId === cloneUserId).map((m) => m.content),
+    ];
+    const examples = formatExampleBlock(
+      await pickExamples(openai, bank, query),
+      cloneName,
+      cloneSaid,
+    );
+    const voice = [examples, getStyleSamples(options.botName, options.scope, shown)]
+      .filter(Boolean)
+      .join("\n\n");
     if (voice) messages.push({ role: "user", content: voice });
   }
   // Everything from here to the current turn is optional context a retry can cut
@@ -593,9 +667,13 @@ export async function generateReply(
     userName,
     scope: options.scope,
     threadMessageIds: chain.ids,
+    shownMessageIds: history.map((m) => m.id),
     maxEntries: MAX_MEMORY_ENTRIES,
   });
   if (memoryBlock) messages.push({ role: "user", content: memoryBlock });
+
+  const nicknameBlock = formatNicknames(options.nicknames ?? []);
+  if (nicknameBlock) messages.push({ role: "user", content: nicknameBlock });
 
   // Channel history is only useful as orientation on a fresh thread
   if (channelHistory && convoHistory.size <= 1) {

@@ -54,7 +54,7 @@ export async function updateCloneMemory(userId: string, entry: GeneralMemoryEntr
       cloneMemory.set(userId, trimmed);
       await saveCloneMemory(userId, trimmed);
     });
-    logger.info(`📥 Clone memory persisted for user ${userId}`);
+    logger.debug(`📥 Clone memory persisted for user ${userId}`);
   } catch (err) {
     logger.error(`[cloneMemory] Failed to update memory for userId=${userId}:`, err);
   }

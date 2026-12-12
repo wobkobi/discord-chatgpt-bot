@@ -148,6 +148,28 @@ A persona is built from a person's real Discord messages.
 3. Review and edit `persona.draft.json`, then save it as `persona.json`. Copy both files into the
    bot's `data/` folder and set `BOT_MODE=persona`.
 
+The bot keeps learning while it runs. Every server message the person sends where the bot can see it
+becomes a candidate style sample for that server. The bank remembers the last message it read in
+each channel; when the bot starts, and again 10 minutes after the person goes quiet (at most an hour
+after they start), it reads everything posted since (up to 10,000 messages per channel per run),
+adds their new replies to the bank, and saves its place, so the bank stays current without a fresh
+export. A channel they talk in that the export didn't cover is followed from then on, if it is in a
+server the bank already follows. That needs the bot to have Read Message History in those channels;
+a channel it can't read is skipped. Embedding the new replies costs a fraction of a cent.
+
+The bot labels people by Discord username and also tells the model their server nicknames. Discord
+has no field for real names, so the bot keeps `data/people.json`, keyed by user ID (IDs survive
+renames). It adds people as they post or get mentioned and keeps their `username` and `nickname`
+current; fill in `names` with what friends call them, real names included. The bot never changes
+`names`, rereads the file when it changes, and can ping someone by any of them:
+
+```json
+{ "123456789012345678": { "username": "sam_99", "nickname": "Sammy", "names": ["Sam"] } }
+```
+
+Without the privileged Server Members intent the bot can't list everyone at startup, so someone who
+hasn't posted or been mentioned since the bot started isn't in the file yet.
+
 ---
 
 ## 🐳 Docker / TrueNAS

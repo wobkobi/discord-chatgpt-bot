@@ -2,10 +2,10 @@
 // Slash command to privately ask the AI assistant a question.
 
 import { trackReply } from "@/controllers/messageController";
-import { getStyleRules } from "@/services/characterService";
+import { finishPersonaReply } from "@/services/characterService";
 import { getOpenAIClient } from "@/services/openaiClient";
+import { namesFor, notePeople } from "@/services/peopleService";
 import {
-  applyStyleRules,
   MEMORY_REPLY_MAX_CHARS,
   MEMORY_USER_MAX_CHARS,
   replaceGifUrls,
@@ -89,12 +89,21 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
     stickers: new Collection<string, unknown>(),
   } as unknown as Message;
 
+  const speaker = interaction.user.username;
   // Server nickname when the member is cached, then the raw API nickname, then global name
   const member = interaction.member;
-  const speaker =
+  const shownAs =
     (member instanceof GuildMember ? member.displayName : member?.nick) ??
     interaction.user.globalName ??
-    interaction.user.username;
+    speaker;
+  // Outside a server there is no member, so the stored nickname is left as it was
+  notePeople([
+    {
+      id: interaction.user.id,
+      username: speaker,
+      nickname: member ? (shownAs !== speaker ? shownAs : null) : undefined,
+    },
+  ]);
 
   // The interaction ID is a real snowflake, so memory rendering can read its time like any
   // message ID; the question rides in the history so it gets the same speaker label
@@ -127,6 +136,7 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
         blocks,
         genericUrls,
         emoteNames: interaction.guild ? guildEmoteNames(interaction.guild) : [],
+        nicknames: [{ username: speaker, nickname: shownAs, called: namesFor(userId) }],
       },
     );
     const files = mathBuffers.map((buf, idx) => ({ attachment: buf, name: `maths-${idx}.png` }));
@@ -137,9 +147,8 @@ async function answer(interaction: ChatInputCommandInteraction): Promise<void> {
       ? replaceEmojiShortcodes(untagged, interaction.guild)
       : untagged;
     const unstyled = resolved || untagged;
-    const rules = getStyleRules();
     // An error notice is the bot's voice, not the clone's, so it is never restyled
-    const output = rules && !failed ? applyStyleRules(unstyled, rules) : unstyled;
+    const output = failed ? unstyled : finishPersonaReply(unstyled);
     // editReply fills the deferred reply; anything past Discord's limits follows as more
     // ephemeral messages
     const sent = await sendChunked(
